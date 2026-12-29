@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BA Analyzer · 战术复盘</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <div><span class="eyebrow">BROKEN ARROW / LOCAL INTELLIGENCE</span><h1>战术复盘台</h1></div>
+    <div id="health" class="status">正在连接本地数据库…</div>
+  </header>
+  <main>
+    <section class="controls panel">
+      <label>对局<select id="matchSelect"></select></label>
+      <label>分析视角<select id="playerSelect"><option value="">全部玩家</option></select></label>
+      <button id="playBtn" type="button">▶ 播放</button>
+      <label class="time-control">时间 <span id="timeLabel">00:00</span>
+        <input id="timeSlider" type="range" min="-60" max="0" step="0.1" value="0">
+      </label>
+    </section>
+    <div id="error" class="error" hidden></div>
+    <section id="cards" class="cards"></section>
+    <div class="workspace">
+      <section class="panel map-panel">
+        <div class="panel-title"><h2>2D 战术态势</h2><span>圆圈：存活单位 · ×：近 20 秒阵亡 · 多边形：目标区</span></div>
+        <canvas id="mapCanvas"></canvas>
+        <div class="legend"><span class="alpha">● Alpha</span><span class="bravo">● Bravo</span><span>点击白给记录可跳转时间</span></div>
+      </section>
+      <aside class="panel zero-panel">
+        <div class="panel-title"><h2>零输出白给</h2><span>可配置启发式</span></div>
+        <div id="zeroList" class="zero-list"></div>
+      </aside>
+    </div>
+    <section class="panel">
+      <div class="panel-title"><h2>战损与占点时间轴</h2><span>点击时间轴跳转</span></div>
+      <canvas id="timelineCanvas"></canvas>
+    </section>
+    <section class="panel">
+      <div class="panel-title"><h2>开局谱与制空门票</h2><span>GhostRoot 真实指令 · 前 2 分钟空军交换 ≠ ROI</span></div>
+      <div id="openingSummary" class="chips"></div>
+      <div class="table-wrap scroll-table"><table><thead><tr><th>指令</th><th>玩家</th><th>单位</th><th>类别 / 角色</th><th>成本</th><th>出生</th><th>成本依据</th></tr></thead><tbody id="openingRows"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <div class="panel-title"><h2>局部交战账单</h2><span>按战损排序 · 点击行跳转 · 补给为就近分配估算</span></div>
+      <div class="table-wrap scroll-table"><table><thead><tr><th>时间</th><th>目标区</th><th>事件</th><th>Alpha 损失</th><th>Bravo 损失</th><th>Alpha 净交换</th><th>补给 kg</th><th>易手</th></tr></thead><tbody id="engagementRows"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <div class="panel-title"><h2>估算经济 ROI</h2><span>直接归因 + 残余估算 · 击杀不重复计入 · 数值越高未必等于战术正确</span></div>
+      <div class="table-wrap scroll-table"><table><thead><tr><th>单位</th><th>成本 / 净投入</th><th>估算伤害价值</th><th>估算 ROI</th><th>直接 ROI</th><th>直接覆盖</th><th>击毁 / 价值</th><th>方法提示</th></tr></thead><tbody id="roiRows"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <div class="panel-title"><h2>玩家战报</h2><span>专精 / 击毁损失 / 伤害 / 补给 / ELO</span></div>
+      <div class="table-wrap"><table><thead><tr><th>玩家</th><th>阵营</th><th>专精</th><th>K / D</th><th>伤害</th><th>补给</th><th>ELO</th></tr></thead><tbody id="playerRows"></tbody></table></div>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
