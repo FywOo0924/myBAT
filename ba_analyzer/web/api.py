@@ -288,7 +288,13 @@ def create_app(
             players = {row["player_id"]: row for row in repo.list_players(fight_id)}
             positions = repo.positions_at(fight_id, t, player_id=player_id, entity_kind=entity_kind)
         for position in positions:
-            position["name"] = catalog.unit_name(int(position["unit_type_id"])) if position["unit_type_id"] is not None else position["entity_kind"]
+            if position["unit_type_id"] is not None:
+                position.update(catalog.unit_meta(int(position["unit_type_id"])))
+            else:
+                position.update({
+                    "name": position["entity_kind"], "category": position["entity_kind"],
+                    "role": position["entity_kind"], "type": position["entity_kind"],
+                })
             player = players.get(position["owner_player_id"])
             position["team_id"] = player["team_id"] if player else None
             position["map_x"] = position["x"]

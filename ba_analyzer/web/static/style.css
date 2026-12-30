@@ -195,6 +195,34 @@ td.wrap, td.method { white-space: normal; }
   font-size: 11px;
 }
 
+.play-controls { display: flex; align-items: end; gap: 7px; }
+.rate-control select { min-width: 70px; }
+.map-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }
+.zoom-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.zoom-controls button { min-width: 32px; padding: 5px 9px; }
+#zoomLabel { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; }
+.map-viewport { position: relative; }
+#mapCanvas { cursor: grab; touch-action: none; }
+#mapCanvas.dragging { cursor: grabbing; }
+.map-tooltip {
+  position: absolute; z-index: 4; max-width: 260px; pointer-events: none;
+  background: #081116ed; border: 1px solid #49616f; border-radius: 6px;
+  padding: 7px 9px; color: var(--text); font-size: 12px; box-shadow: 0 5px 18px #0008;
+}
+.map-tooltip small { display: block; margin-top: 2px; }
+.detailed-legend { display: grid; gap: 6px; padding: 7px 0 2px; }
+.legend-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; }
+.legend-section-title { color: var(--muted); font-size: 11px; min-width: 52px; }
+.legend-player-group { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.legend-team { font-size: 11px; font-weight: 600; }
+.legend-player { display: inline-flex; align-items: center; gap: 4px; max-width: 145px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12px; }
+.legend-swatch { width: 10px; height: 10px; flex: none; border-radius: 50%; border: 1px solid #071015; }
+.legend-notes { color: var(--muted); font-size: 12px; }
+.legend-group { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.legend-shape { display: inline-grid; place-items: center; width: 19px; height: 19px; font-size: 17px; line-height: 1; color: #d7e2e8; text-shadow: 0 1px 2px #000; }
+.legend-divider { color: #49616f; margin-inline: 2px; }
+.legend-muted { opacity: .45; }
+
 @media (max-width: 1000px) {
   .site-header, main { padding-inline: 16px; }
   .moment-grid, .opening-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }

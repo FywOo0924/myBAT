@@ -70,6 +70,10 @@ class WebApiTests(unittest.TestCase):
         positions = self.client.get("/api/matches/10348003/positions?t=85.6").json()["positions"]
         self.assertGreater(len(positions), 50)
         self.assertTrue(all(position["map_z"] <= 0 for position in positions))
+        self.assertTrue(all({"category", "role", "type"} <= position.keys() for position in positions))
+        symbols = self.client.get("/static/map_symbols.js")
+        self.assertEqual(symbols.status_code, 200)
+        self.assertIn("BAMapSymbols", symbols.text)
         image = self.client.get("/api/maps/nuclearlenin/minimap.jpg")
         self.assertEqual(image.status_code, 200)
         self.assertEqual(image.headers["content-type"], "image/jpeg")

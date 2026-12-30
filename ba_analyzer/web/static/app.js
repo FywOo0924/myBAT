@@ -5,7 +5,10 @@ const state = {
   matches: [], detail: null, units: [], positions: [], review: null, player: null,
   timeline: {deaths: [], objectives: []}, opening: {summaries: [], purchases: []},
   engagements: [], roi: [], engagement: null, mapImage: null, mapBounds: null,
+  mapView: {zoom: 1, centerX: null, centerZ: null}, mapGesture: null,
+  playerColors: new Map(), playbackRate: 8, playbackLast: null,
   t: 0, focus: null, timer: null, positionTimer: null, positionAbort: null,
+  positionInFlight: false, positionQueued: false,
   matchRequest: 0, reviewRequest: 0, engagementRequest: 0, roiRequest: 0,
   roiEvidence: [], coverageItems: [], coverageLimit: 24,
   notes: {bookmarks: [], feedback: {}}, editing: null, bookmarkDraft: null,
@@ -27,6 +30,24 @@ const point = (x, z) => hasNumber(x) && hasNumber(z) ? {x, z} : null;
 const labelFor = (names, value) => Object.hasOwn(names, value) ? names[value] : value;
 const perspective = rows => state.player === null ? rows : rows.filter(row => row.owner_player_id === state.player);
 const fightId = () => state.detail?.match.fight_id;
+function buildPlayerColors(players) {
+  const symbols = window.BAMapSymbols;
+  const counters = {0: 0, 1: 0};
+  const result = new Map();
+  const sorted = [...(players ?? [])].sort((a, b) =>
+    (a.team_id - b.team_id) || ((a.slot_idx ?? 99) - (b.slot_idx ?? 99)) || (a.player_id - b.player_id));
+  for (const player of sorted) {
+    const team = Number(player.team_id);
+    if ((team === 0 || team === 1) && symbols?.playerColor) {
+      result.set(player.player_id, symbols.playerColor(team, counters[team]));
+      counters[team]++;
+    } else {
+      result.set(player.player_id, symbols?.NEUTRAL_COLOR ?? "#9aa7b4");
+    }
+  }
+  return result;
+}
+
 const playerName = id => state.detail?.players.find(player => player.player_id === id)?.name ?? (id == null ? "全局视角" : `#${id}`);
 const unitName = id => state.unitById?.get(id)?.name ?? (id == null ? "—" : `#${id}`);
 const timeButton = (action, id, time) => button(action, id, fmtTime(time), "link");
@@ -137,6 +158,7 @@ async function loadMatch(id) {
     state.positionAbort?.abort();
     state.engagementRequest++;
     Object.assign(state, {detail, units, timeline, opening, engagements, roi, t: 0, focus: null, positions: [], engagement: null});
+    state.playerColors = buildPlayerColors(detail.players);
     state.unitById = new Map(units.map(unit => [unit.net_id, unit]));
     state.deathById = new Map(timeline.deaths.map(death => [death.victim_net_id, death]));
     state.engagementById = new Map(engagements.map(item => [item.engagement_id, item]));
@@ -736,6 +758,11 @@ function loadMap() {
   const id = fightId();
   state.mapImage = null;
   state.mapBounds = info?.bounds ?? null;
+  state.mapView = {zoom: 1, centerX: null, centerZ: null};
+  state.mapGesture = null;
+  $("mapTooltip").hidden = true;
+  renderMapLegend();
+  updateZoomControls();
   status.hidden = Boolean(info);
   status.textContent = info ? "" : "地图底图未缓存，使用回放坐标绘制。";
   const [width, height] = info?.size ?? [1, 1];
@@ -781,12 +808,131 @@ function mapLimits() {
   return state.mapBounds;
 }
 
+const MAP_MIN_ZOOM = 1;
+const MAP_MAX_ZOOM = 8;
+const clampNumber = (value, min, max) => Math.min(max, Math.max(min, value));
+
+function mapProjection(width, height) {
+  const bounds = mapLimits();
+  if (!bounds) return null;
+  const spanX = Math.max(1e-6, bounds.xmax - bounds.xmin);
+  const spanZ = Math.max(1e-6, bounds.zmax - bounds.zmin);
+  const scale = Math.min(width / spanX, height / spanZ) * state.mapView.zoom;
+  const visibleX = width / scale;
+  const visibleZ = height / scale;
+  const midX = (bounds.xmin + bounds.xmax) / 2;
+  const midZ = (bounds.zmin + bounds.zmax) / 2;
+  const centerX = state.mapView.centerX ?? midX;
+  const centerZ = state.mapView.centerZ ?? midZ;
+  const halfX = visibleX / 2;
+  const halfZ = visibleZ / 2;
+  const clampedX = visibleX >= spanX ? midX : clampNumber(centerX, bounds.xmin + halfX, bounds.xmax - halfX);
+  const clampedZ = visibleZ >= spanZ ? midZ : clampNumber(centerZ, bounds.zmin + halfZ, bounds.zmax - halfZ);
+  const x = value => width / 2 + (value - clampedX) * scale;
+  const z = value => height / 2 + (value - clampedZ) * scale;
+  return {bounds, scale, centerX: clampedX, centerZ: clampedZ, x, z,
+    toWorld: (px, pz) => ({x: clampedX + (px - width / 2) / scale, z: clampedZ + (pz - height / 2) / scale})};
+}
+
+function updateZoomControls() {
+  $("zoomLabel").textContent = `${state.mapView.zoom.toFixed(1)}×`;
+  $("zoomOut").disabled = state.mapView.zoom <= MAP_MIN_ZOOM;
+  $("zoomIn").disabled = state.mapView.zoom >= MAP_MAX_ZOOM;
+}
+
+function setMapZoom(nextZoom, clientX, clientY) {
+  const canvas = $("mapCanvas");
+  const rect = canvas.getBoundingClientRect();
+  const before = mapProjection(rect.width, rect.height);
+  if (!before) return;
+  const px = clientX === undefined ? rect.width / 2 : clientX - rect.left;
+  const pz = clientY === undefined ? rect.height / 2 : clientY - rect.top;
+  const anchor = before.toWorld(px, pz);
+  state.mapView.zoom = clampNumber(nextZoom, MAP_MIN_ZOOM, MAP_MAX_ZOOM);
+  state.mapView.centerX = before.centerX;
+  state.mapView.centerZ = before.centerZ;
+  if (state.mapView.zoom === MAP_MIN_ZOOM) {
+    state.mapView.centerX = state.mapView.centerZ = null;
+  } else {
+    const after = mapProjection(rect.width, rect.height);
+    const worldAfter = after.toWorld(px, pz);
+    state.mapView.centerX += anchor.x - worldAfter.x;
+    state.mapView.centerZ += anchor.z - worldAfter.z;
+  }
+  updateZoomControls();
+  drawMap();
+}
+
+function resetMapView() {
+  state.mapView = {zoom: 1, centerX: null, centerZ: null};
+  updateZoomControls();
+  drawMap();
+}
+
+function centerMapOn(x, z, zoom = 2.5) {
+  state.mapView.zoom = clampNumber(zoom, MAP_MIN_ZOOM, MAP_MAX_ZOOM);
+  state.mapView.centerX = x;
+  state.mapView.centerZ = z;
+  updateZoomControls();
+}
+
+function mapUnitAt(clientX, clientY) {
+  const canvas = $("mapCanvas");
+  const rect = canvas.getBoundingClientRect();
+  const projection = mapProjection(rect.width, rect.height);
+  if (!projection) return null;
+  const px = clientX - rect.left;
+  const pz = clientY - rect.top;
+  let nearest = null;
+  let best = 14;
+  for (const unit of state.positions) {
+    if (!point(unit.map_x, unit.map_z)) continue;
+    const distance = Math.hypot(projection.x(unit.map_x) - px, projection.z(unit.map_z) - pz);
+    if (distance <= best) {
+      best = distance;
+      nearest = unit;
+    }
+  }
+  return nearest ? {unit: nearest, x: px, y: pz} : null;
+}
+
+function renderMapLegend() {
+  const symbols = window.BAMapSymbols;
+  if (!symbols?.legend) {
+    $("mapLegend").textContent = "图例资源未加载";
+    return;
+  }
+  const glyphs = {circle: "●", triangle: "▲", square: "■", diamond: "◆", hexagon: "⬢", supply: "▣", unknown: "◌"};
+  const shapeItems = symbols.legend.map(item => `<span class="legend-group" title="${escapeHtml(item.description)}">
+    <span class="legend-shape">${glyphs[item.shape] || "●"}</span>
+    <span>${escapeHtml(item.label)}</span></span>`).join("");
+  const players = state.detail?.players ?? [];
+  const sorted = [...players].sort((a, b) =>
+    (a.team_id - b.team_id) || ((a.slot_idx ?? 99) - (b.slot_idx ?? 99)) || (a.player_id - b.player_id));
+  const teamColors = [0, 1].map(team => {
+    const members = sorted.filter(player => Number(player.team_id) === team).map(player => {
+      const color = state.playerColors.get(player.player_id) ?? symbols.NEUTRAL_COLOR;
+      return `<span class="legend-player" title="${escapeHtml(teamName(team))} · ${escapeHtml(player.name)}">
+        <span class="legend-swatch" style="background:${color}"></span>${escapeHtml(player.name)}</span>`;
+    }).join("");
+    return `<span class="legend-player-group"><span class="legend-team ${team === 0 ? "alpha" : "bravo"}">${team === 0 ? "Alpha 冷色" : "Bravo 暖色"}</span>${members}</span>`;
+  }).join("");
+  $("mapLegend").innerHTML = `<div class="legend-row"><span class="legend-section-title">玩家颜色</span>${teamColors}</div>
+    <div class="legend-row"><span class="legend-section-title">单位职责</span>${shapeItems}</div>
+    <div class="legend-row legend-notes"><span>白框：所选玩家</span><span>金色：证据位置</span><span>×：近期阵亡</span></div>`;
+}
+
 function drawMap() {
   const {ctx, width, height} = prepareCanvas($("mapCanvas"));
   ctx.fillStyle = "#09161d";
   ctx.fillRect(0, 0, width, height);
-  if (state.mapImage) {
-    ctx.drawImage(state.mapImage, 0, 0, width, height);
+  const projection = mapProjection(width, height);
+  if (state.mapImage && projection) {
+    const {bounds} = projection;
+    const left = projection.x(bounds.xmin);
+    const top = projection.z(bounds.zmin);
+    ctx.drawImage(state.mapImage, left, top,
+      projection.x(bounds.xmax) - left, projection.z(bounds.zmax) - top);
   } else {
     ctx.strokeStyle = "#233640";
     ctx.lineWidth = 1;
@@ -799,10 +945,8 @@ function drawMap() {
     }
     ctx.stroke();
   }
-  const bounds = mapLimits();
-  if (!bounds) return;
-  const x = value => (value - bounds.xmin) / (bounds.xmax - bounds.xmin) * width;
-  const z = value => (value - bounds.zmin) / (bounds.zmax - bounds.zmin) * height;
+  if (!projection) return;
+  const {x, z} = projection;
   const owners = {};
   for (const event of state.timeline.objectives) {
     if (event.battle_s <= state.t) owners[event.zone_id] = event.owner_team;
@@ -839,19 +983,28 @@ function drawMap() {
     ctx.stroke();
   }
   const members = new Set(focus?.members ?? []);
+  const symbols = window.BAMapSymbols;
   for (const unit of state.positions) {
     if (!point(unit.map_x, unit.map_z)) continue;
     const selected = unit.owner_player_id === state.player;
     const highlighted = members.has(unit.net_id);
-    const radius = highlighted ? 5 : selected ? 3.5 : 2.5;
-    ctx.globalAlpha = (state.player === null || selected || highlighted) ? 1 : .55;
-    ctx.beginPath();
-    ctx.arc(x(unit.map_x), z(unit.map_z), radius, 0, Math.PI * 2);
-    ctx.fillStyle = colors[unit.team_id] ?? "#ddd";
+    const meta = symbols?.classify ? symbols.classify(unit) : "unknown";
+    const radius = highlighted ? 9 : selected ? 8 : 6.5;
+    ctx.globalAlpha = (state.player === null || selected || highlighted) ? 1 : .65;
+    if (symbols?.traceSymbol) symbols.traceSymbol(ctx, meta, x(unit.map_x), z(unit.map_z), radius);
+    else {
+      ctx.beginPath();
+      ctx.arc(x(unit.map_x), z(unit.map_z), radius, 0, Math.PI * 2);
+    }
+    const playerColor = state.playerColors.get(unit.owner_player_id);
+    ctx.fillStyle = playerColor ?? (symbols?.playerColor ? symbols.playerColor(unit.team_id, 0) : colors[unit.team_id] ?? "#ddd");
     ctx.fill();
+    ctx.strokeStyle = "#081015cc";
+    ctx.lineWidth = 1;
+    ctx.stroke();
     if (selected || highlighted) {
       ctx.strokeStyle = highlighted ? "#f3c969" : "#fff";
-      ctx.lineWidth = 1.25;
+      ctx.lineWidth = 1.5;
       ctx.stroke();
     }
   }
@@ -862,7 +1015,7 @@ function drawMap() {
     const pz = z(death.map_z);
     const selected = death.victim_player_id === state.player;
     const size = selected ? 5 : 3;
-    ctx.strokeStyle = colors[death.victim_team] ?? "#fff";
+    ctx.strokeStyle = state.playerColors.get(death.victim_player_id) ?? colors[death.victim_team] ?? "#fff";
     ctx.lineWidth = selected ? 2.5 : 1.5;
     ctx.beginPath();
     ctx.moveTo(px - size, pz - size);
@@ -948,16 +1101,33 @@ function drawTimeline() {
 
 async function updatePositions() {
   if (!state.detail) return;
-  state.positionAbort?.abort();
+  if (state.positionInFlight) {
+    state.positionQueued = true;
+    return;
+  }
+  state.positionInFlight = true;
+  state.positionQueued = false;
+  const requestedT = state.t;
+  const requestedFight = fightId();
   const controller = new AbortController();
   state.positionAbort = controller;
   try {
-    const data = await api(`/api/matches/${fightId()}/positions?${new URLSearchParams({t: state.t})}`, {signal: controller.signal});
-    if (controller.signal.aborted) return;
-    state.positions = data.positions;
-    drawMap();
+    const data = await api(`/api/matches/${requestedFight}/positions?${new URLSearchParams({t: requestedT})}`, {signal: controller.signal});
+    if (controller.signal.aborted || requestedFight !== fightId()) return;
+    if (requestedT === state.t) {
+      state.positions = data.positions;
+      drawMap();
+    } else {
+      state.positionQueued = true;
+    }
   } catch (error) {
     if (!controller.signal.aborted) showError(`无法读取该时刻的地图位置 · ${error.message}`);
+  } finally {
+    state.positionInFlight = false;
+    if (state.positionQueued) {
+      state.positionQueued = false;
+      queuePositionUpdate(0);
+    }
   }
 }
 
@@ -970,27 +1140,68 @@ function drawAll() {
   drawTimeline();
 }
 
+function queuePositionUpdate(delay = 75) {
+  clearTimeout(state.positionTimer);
+  state.positionTimer = setTimeout(() => {
+    state.positionTimer = null;
+    updatePositions();
+  }, delay);
+}
+
 function seek(t) {
   if (!hasNumber(t) || !state.detail) return;
   state.t = Math.min(Number($("timeSlider").max), Math.max(Number($("timeSlider").min), t));
   drawAll();
-  clearTimeout(state.positionTimer);
-  state.positionAbort?.abort();
-  state.positionTimer = setTimeout(updatePositions, 75);
+  queuePositionUpdate(75);
 }
 
 function focusAt(target, scroll = true) {
   state.focus = target;
   stopPlay();
+  if (target.point) centerMapOn(target.point.x, target.point.z, Math.max(2.5, state.mapView.zoom));
   seek(target.t);
   if (scroll) $("mapPanel").scrollIntoView({block: "start"});
 }
 
 function stopPlay() {
-  clearInterval(state.timer);
+  if (state.timer !== null) cancelAnimationFrame(state.timer);
   state.timer = null;
+  state.playbackLast = null;
   $("playBtn").textContent = "▶ 播放";
-  $("playBtn").ariaLabel = "播放回放（8 倍速）";
+  $("playBtn").ariaLabel = `播放回放（${state.playbackRate} 倍速）`;
+}
+
+function playbackTick(now) {
+  if (state.timer === null || !state.detail) return;
+  if (state.playbackLast === null) state.playbackLast = now;
+  const elapsed = Math.min(0.25, Math.max(0, (now - state.playbackLast) / 1000));
+  state.playbackLast = now;
+  const max = Number($("timeSlider").max);
+  state.t = Math.min(max, state.t + elapsed * state.playbackRate);
+  drawAll();
+  if (!state.positionTimer && !state.positionInFlight) {
+    state.positionTimer = setTimeout(() => {
+      state.positionTimer = null;
+      updatePositions();
+    }, 100);
+  } else if (state.positionInFlight) {
+    state.positionQueued = true;
+  }
+  if (state.t >= max) {
+    stopPlay();
+    queuePositionUpdate(0);
+    return;
+  }
+  state.timer = requestAnimationFrame(playbackTick);
+}
+
+function startPlay() {
+  if (!state.detail || state.timer !== null) return;
+  if (state.t >= Number($("timeSlider").max)) seek(0);
+  $("playBtn").textContent = "⏸ 暂停";
+  $("playBtn").ariaLabel = "暂停回放";
+  state.playbackLast = null;
+  state.timer = requestAnimationFrame(playbackTick);
 }
 
 function importStatus(message) {
@@ -1171,18 +1382,94 @@ $("backBtn").onclick = () => {
   seek(state.t - 10);
 };
 $("playBtn").onclick = () => {
-  if (state.timer) {
-    stopPlay();
+  if (state.timer !== null) stopPlay();
+  else startPlay();
+};
+$("playbackRate").onchange = event => {
+  state.playbackRate = Number(event.target.value);
+  state.playbackLast = null;
+  if (state.timer === null) stopPlay();
+};
+document.addEventListener("visibilitychange", () => {
+  state.playbackLast = null;
+});
+$("zoomIn").onclick = () => setMapZoom(state.mapView.zoom * 1.5);
+$("zoomOut").onclick = () => setMapZoom(state.mapView.zoom / 1.5);
+$("zoomReset").onclick = resetMapView;
+$("legendToggle").onclick = () => {
+  const hidden = !$("mapLegend").hidden;
+  $("mapLegend").hidden = hidden;
+  $("legendToggle").setAttribute("aria-expanded", String(!hidden));
+};
+$("mapCanvas").addEventListener("wheel", event => {
+  if (!state.detail) return;
+  event.preventDefault();
+  setMapZoom(state.mapView.zoom * Math.exp(-event.deltaY * 0.0015), event.clientX, event.clientY);
+}, {passive: false});
+$("mapCanvas").addEventListener("pointerdown", event => {
+  if (event.button !== 0 || !state.detail) return;
+  const rect = event.currentTarget.getBoundingClientRect();
+  const projection = mapProjection(rect.width, rect.height);
+  if (!projection) return;
+  state.mapGesture = {id: event.pointerId, startX: event.clientX, startY: event.clientY,
+    centerX: projection.centerX, centerZ: projection.centerZ, moved: false};
+  event.currentTarget.setPointerCapture(event.pointerId);
+  event.currentTarget.classList.add("dragging");
+  $("mapTooltip").hidden = true;
+});
+$("mapCanvas").addEventListener("pointermove", event => {
+  const canvas = event.currentTarget;
+  const gesture = state.mapGesture;
+  if (gesture && gesture.id === event.pointerId) {
+    const rect = canvas.getBoundingClientRect();
+    const projection = mapProjection(rect.width, rect.height);
+    const dx = event.clientX - gesture.startX;
+    const dz = event.clientY - gesture.startY;
+    if (Math.hypot(dx, dz) > 2) gesture.moved = true;
+    state.mapView.centerX = gesture.centerX - dx / projection.scale;
+    state.mapView.centerZ = gesture.centerZ - dz / projection.scale;
+    drawMap();
     return;
   }
-  if (state.t >= Number($("timeSlider").max)) seek(0);
-  $("playBtn").textContent = "⏸ 暂停";
-  $("playBtn").ariaLabel = "暂停回放";
-  state.timer = setInterval(() => {
-    if (state.t >= Number($("timeSlider").max)) stopPlay();
-    else seek(state.t + 2);
-  }, 250);
-};
+  const hit = mapUnitAt(event.clientX, event.clientY);
+  const tooltip = $("mapTooltip");
+  if (!hit) {
+    tooltip.hidden = true;
+    return;
+  }
+  const unit = hit.unit;
+  tooltip.innerHTML = `<strong>${escapeHtml(unit.name)}</strong><small>${escapeHtml(roleText(unit))}</small><small>${escapeHtml(playerName(unit.owner_player_id))} · ${teamName(unit.team_id)}</small>`;
+  const rect = canvas.getBoundingClientRect();
+  const viewport = tooltip.parentElement.getBoundingClientRect();
+  const offsetX = rect.left - viewport.left;
+  const offsetY = rect.top - viewport.top;
+  tooltip.style.left = `${clampNumber(offsetX + hit.x + 13, 4, Math.max(4, viewport.width - 270))}px`;
+  tooltip.style.top = `${clampNumber(offsetY + hit.y + 13, 4, Math.max(4, viewport.height - 85))}px`;
+  tooltip.hidden = false;
+});
+$("mapCanvas").addEventListener("pointerup", event => {
+  const gesture = state.mapGesture;
+  if (gesture && gesture.id === event.pointerId) {
+    state.mapGesture = null;
+    event.currentTarget.classList.remove("dragging");
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (gesture.moved) return;
+  }
+  const hit = mapUnitAt(event.clientX, event.clientY);
+  if (hit) {
+    const unit = hit.unit;
+    state.focus = {t: state.t, point: point(unit.map_x, unit.map_z), members: [unit.net_id],
+      label: `${unit.name} · ${playerName(unit.owner_player_id)}`};
+    drawAll();
+  }
+});
+$("mapCanvas").addEventListener("pointercancel", event => {
+  state.mapGesture = null;
+  event.currentTarget.classList.remove("dragging");
+});
+$("mapCanvas").addEventListener("pointerleave", event => {
+  if (!state.mapGesture) $("mapTooltip").hidden = true;
+});
 $("timelineCanvas").onclick = event => {
   const {left, width} = event.currentTarget.getBoundingClientRect();
   const min = Number($("timeSlider").min);

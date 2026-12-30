@@ -11,7 +11,8 @@
 
 ## 功能
 
-- **回放与时间轴**读取本地 ZIP 或按公开比赛 ID 下载回放。以回放阶段事件校准开战零点，展示战损、占点与单位位置。
+- **回放与时间轴**读取本地 ZIP 或按公开比赛 ID 下载回放。以回放阶段事件校准开战零点，展示战损、占点与单位位置。支持 0.5×～32× 倍速播放。
+- **地图交互与图例**支持 1×～8× 滚轮/按钮缩放、拖动平移和全图复位；单位按职责使用圆点、方形、三角形等图标，Alpha 使用冷色系、Bravo 使用暖色系，每队 5 名玩家各有一种独立颜色（共 10 色）；地图下方图例说明玩家色块、形状和标记，悬浮单位可查看型号与玩家。书签和重点时刻跳转会定位并放大地图。
 - **开局与抢点**展示开局 GhostRoot 序列、实际单位关联、制空前两分钟交换和首次入区时间。路线面板可复核实际轨迹，路网估算使用单独机动的静态速度参数。
 - **交战与经济**按事件分组，查看时间顺序、射击来源及伤害证据。单位表分别显示出兵投入、返还、补给、伤害估算和击毁价值。
 - **生存与协同**按单位职责查看生命周期和短时零伤害阵亡。2.5D 地形与单位轨迹用于估算装甲伴随、防空与侦察风险窗口。
@@ -27,6 +28,7 @@ python3 -m ba_analyzer download 10348003 --output-dir samples
 python3 -m ba_analyzer prepare --replay a.replay.zip --replay b.replay.zip
 python3 -m ba_analyzer serve --open-browser
 python3 -m unittest discover -v
+node --test tests/js/map_symbols.test.mjs tests/js/map_interactions.test.mjs
 ```
 
 命令行基础解析只依赖 Python 标准库。Web 与完整地形估算可用 `python3 -m pip install -e '.[web,dev]'`。未缓存的地图可按场景运行 `assets <scene> --heights` 后重新执行 `import --tactics`。已导入的旧版本战报可以通过 `prepare` 逐局更新，前提是原回放仍可读取。

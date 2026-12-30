@@ -30,6 +30,13 @@
         <div class="play-controls">
           <button id="backBtn" type="button" aria-label="后退 10 秒">−10 秒</button>
           <button id="playBtn" type="button" aria-label="播放回放">▶ 播放</button>
+          <label class="rate-control" for="playbackRate"><span class="sr-only">播放倍速</span>
+            <select id="playbackRate" aria-label="播放倍速">
+              <option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option>
+              <option value="4">4×</option><option value="8" selected>8×</option>
+              <option value="16">16×</option><option value="32">32×</option>
+            </select>
+          </label>
         </div>
         <label class="time-control">时间 <output id="timeLabel" for="timeSlider">00:00</output>
           <input id="timeSlider" type="range" min="-60" max="0" step="0.1" value="0">
@@ -52,8 +59,21 @@
       <div class="workspace">
         <section class="panel map-panel" id="mapPanel">
           <div class="panel-title"><h2>2D 战术态势</h2><span id="mapFocusLabel"></span></div>
-          <canvas id="mapCanvas" aria-label="回放战术地图"></canvas>
-          <div class="legend"><span class="alpha">● Alpha</span><span class="bravo">● Bravo</span><span>描边为所选玩家</span><span>× 近 20 秒阵亡</span><span class="accent">⊕ 当前证据位置</span></div>
+          <div class="map-toolbar" aria-label="地图视图控制">
+            <div class="zoom-controls">
+              <button id="zoomOut" type="button" aria-label="缩小地图">−</button>
+              <output id="zoomLabel" for="zoomOut zoomIn">1.0×</output>
+              <button id="zoomIn" type="button" aria-label="放大地图">+</button>
+              <button id="zoomReset" type="button">全图</button>
+              <span class="subtle">滚轮缩放 · 拖动平移</span>
+            </div>
+            <button id="legendToggle" type="button" aria-expanded="true" aria-controls="mapLegend">图例</button>
+          </div>
+          <div class="map-viewport">
+            <canvas id="mapCanvas" aria-label="回放战术地图"></canvas>
+            <div id="mapTooltip" class="map-tooltip" hidden></div>
+          </div>
+          <div id="mapLegend" class="legend detailed-legend"></div>
           <p id="mapStatus" class="subtle" role="status" hidden></p>
           <div class="panel-title timeline-title"><h3>战损与占点时间轴</h3><span>点击跳转 · 金色为书签</span></div>
           <canvas id="timelineCanvas" aria-label="战损与占点时间轴"></canvas>
@@ -122,6 +142,7 @@
       </section>
     </div>
   </main>
+  <script src="/static/map_symbols.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
