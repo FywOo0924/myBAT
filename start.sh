@@ -9,7 +9,7 @@ PYTHON_BIN="${PYTHON:-python3}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 DB="${DB:-data/ba_analyzer.db}"
-REPLAY="${REPLAY:-samples/fight_10348003.replay.zip}"
+REPLAY="${REPLAY:-}"
 OPEN_BROWSER="${OPEN_BROWSER:-1}"
 SKIP_SETUP="${SKIP_SETUP:-0}"
 SERVER_PID=""
@@ -22,7 +22,7 @@ Options:
   --port PORT       Listen port (default: 8000, or PORT env)
   --host HOST       Listen host (default: 127.0.0.1, or HOST env)
   --db PATH         SQLite path (default: data/ba_analyzer.db)
-  --replay PATH     Replay used when the database is empty
+  --replay PATH     Import the specified replay before starting
   --no-browser      Start the server without opening a browser
   --skip-setup      Skip replay/asset setup and only start the server
   -h, --help        Show this help
@@ -58,7 +58,7 @@ if [[ -d "$ROOT_DIR/.deps" ]]; then
   export PYTHONPATH="$ROOT_DIR/.deps${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-if ! "$PYTHON_BIN" -c 'import fastapi, uvicorn' >/dev/null 2>&1; then
+if ! "$PYTHON_BIN" -c 'import fastapi, uvicorn, numpy, PIL' >/dev/null 2>&1; then
   log "Web dependencies are missing; installing into .deps/ (one-time setup)"
   mkdir -p .deps .cache
   if ! "$PYTHON_BIN" -m pip --version >/dev/null 2>&1; then
@@ -77,76 +77,16 @@ PY
     "$PYTHON_BIN" .cache/get-pip.py --target .deps
     export PYTHONPATH="$ROOT_DIR/.deps${PYTHONPATH:+:$PYTHONPATH}"
   fi
-  "$PYTHON_BIN" -m pip install --disable-pip-version-check --target .deps fastapi uvicorn
+  "$PYTHON_BIN" -m pip install --disable-pip-version-check --target .deps fastapi uvicorn numpy Pillow
 fi
-"$PYTHON_BIN" -c 'import fastapi, uvicorn' >/dev/null 2>&1 || die "Could not load FastAPI/Uvicorn"
+"$PYTHON_BIN" -c 'import fastapi, uvicorn, numpy, PIL' >/dev/null 2>&1 || die "Could not load FastAPI/Uvicorn"
 
-read -r MATCH_COUNT POSITION_COUNT ANALYSIS_COUNT < <("$PYTHON_BIN" - "$DB" <<'PY'
-import sqlite3
-import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-if not path.is_file():
-    print(0, 0, 0)
-else:
-    try:
-        con = sqlite3.connect(f"file:{path.resolve()}?mode=ro", uri=True)
-        tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        matches = con.execute("SELECT COUNT(*) FROM matches").fetchone()[0] if "matches" in tables else 0
-        positions = con.execute("SELECT COUNT(*) FROM semantic_positions").fetchone()[0] if "semantic_positions" in tables else 0
-        analysis = con.execute("SELECT COUNT(*) FROM analysis_runs").fetchone()[0] if "analysis_runs" in tables else 0
-        print(matches, positions, analysis)
-    except sqlite3.Error:
-        print(0, 0, 0)
-PY
-)
-
-if [[ "$SKIP_SETUP" != 1 && "$MATCH_COUNT" != 0 && "$ANALYSIS_COUNT" == 0 ]]; then
-  DB_REPLAY="$("$PYTHON_BIN" - "$DB" <<'PY'
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-row = con.execute("SELECT replay_path FROM matches ORDER BY fight_id LIMIT 1").fetchone()
-print(row[0] if row else "")
-PY
-)"
-  if [[ -n "$DB_REPLAY" && -f "$DB_REPLAY" ]]; then
-    REPLAY="$DB_REPLAY"
+if [[ "$SKIP_SETUP" != 1 ]]; then
+  PREPARE_ARGS=(prepare --db "$DB")
+  if [[ -n "$REPLAY" ]]; then
+    PREPARE_ARGS+=(--replay "$REPLAY")
   fi
-fi
-
-if [[ "$SKIP_SETUP" != 1 && ( "$MATCH_COUNT" == 0 || "$POSITION_COUNT" == 0 || "$ANALYSIS_COUNT" == 0 ) ]]; then
-  if [[ ! -f "$REPLAY" && "$REPLAY" == "samples/fight_10348003.replay.zip" ]]; then
-    log "Downloading the public sample replay"
-    "$PYTHON_BIN" -m ba_analyzer download 10348003 --output-dir samples
-  fi
-  [[ -f "$REPLAY" ]] || die "No imported semantic data and replay not found: $REPLAY"
-  SCENE="$("$PYTHON_BIN" - "$REPLAY" <<'PY'
-import json, sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as archive:
-    manifest = json.loads(archive.read("manifest.json"))
-    metadata = json.loads(archive.read(manifest.get("metadataPath", "metadata.json")))
-print(metadata["mapSceneName"])
-PY
-)"
-  log "Caching $SCENE map assets and static unit tables"
-  "$PYTHON_BIN" -m ba_analyzer assets "$SCENE" --heights >/dev/null
-  log "Importing replay and semantic timelines (usually takes 15–30 seconds)"
-  "$PYTHON_BIN" -m ba_analyzer import "$REPLAY" --db "$DB" --tactics
-fi
-
-# Ensure every imported match has its map and the catalog; cached files are reused.
-if [[ "$SKIP_SETUP" != 1 && "$MATCH_COUNT" != 0 ]]; then
-  while IFS= read -r SCENE; do
-    [[ -n "$SCENE" ]] || continue
-    log "Checking assets for $SCENE"
-    "$PYTHON_BIN" -m ba_analyzer assets "$SCENE" >/dev/null
-  done < <("$PYTHON_BIN" - "$DB" <<'PY'
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-for (scene,) in con.execute("SELECT DISTINCT map_scene FROM matches WHERE map_scene != ''"):
-    print(scene)
-PY
-)
+  "$PYTHON_BIN" -m ba_analyzer "${PREPARE_ARGS[@]}"
 fi
 
 URL="http://$HOST:$PORT"

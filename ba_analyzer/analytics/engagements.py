@@ -164,6 +164,9 @@ class EngagementEvent:
     victim_cost: float = 0.0
     event_type: str = "shot"
     supply_cost: float = 0.0
+    source_x: float | None = None
+    source_z: float | None = None
+    source_is_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -284,6 +287,8 @@ def coerce_event(raw: EngagementEvent | Mapping[str, Any] | Any) -> EngagementEv
             victim_cost=_non_negative_float(raw.victim_cost),
             event_type=_canonical_event_type(raw.event_type),
             supply_cost=_non_negative_float(raw.supply_cost),
+            source_x=_coord(raw.source_x), source_z=_coord(raw.source_z),
+            source_is_fallback=raw.source_is_fallback,
         )
 
     sentinel = object()
@@ -318,6 +323,8 @@ def coerce_event(raw: EngagementEvent | Mapping[str, Any] | Any) -> EngagementEv
         victim_cost=_non_negative_float(value_or("victim_cost")),
         event_type=_canonical_event_type(value_or("event_type", "type", default="shot")),
         supply_cost=_non_negative_float(value_or("supply_cost", "supply")),
+        source_x=_coord(value_or("source_x")), source_z=_coord(value_or("source_z")),
+        source_is_fallback=bool(value_or("source_is_fallback", default=False)),
     )
 
 

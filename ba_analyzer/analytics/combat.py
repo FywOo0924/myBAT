@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from dataclasses import dataclass, replace
-from typing import Any, Iterable
+from typing import Any
 
 from ba_analyzer.analytics.engagements import (
     Engagement,
@@ -22,7 +22,7 @@ from ba_analyzer.parser.semantic import PositionSample, SemanticParseResult
 class PositionBook:
     def __init__(self, semantic: SemanticParseResult):
         self.samples = {
-            net_id: [sample for sample in entity.positions if not sample.is_local]
+            net_id: entity.positions
             for net_id, entity in semantic.entities.items()
         }
         self.times = {net_id: [sample.stream_time_ms for sample in samples] for net_id, samples in self.samples.items()}
@@ -32,7 +32,7 @@ class PositionBook:
             return None
         samples = self.samples.get(net_id, [])
         index = bisect_right(self.times.get(net_id, []), stream_time_ms) - 1
-        return samples[index] if index >= 0 else None
+        return samples[index] if index >= 0 and not samples[index].is_local else None
 
 
 @dataclass(frozen=True)
@@ -95,11 +95,16 @@ class CombatAnalysis:
     engagements: tuple[MatchEngagement, ...]
     diagnostics: EngagementAnalysisResult
     supply_diagnostics: SupplyDiagnostics = SupplyDiagnostics()
+    config: EngagementConfig = EngagementConfig()
 
     def as_dict(self, clock: ClockCalibration) -> dict[str, Any]:
         return {
             "engagements": [item.as_dict(clock) for item in self.engagements],
             "diagnostics": {
+                "config": {
+                    **self.config.__dict__,
+                    "relevant_event_types": sorted(self.config.relevant_event_types),
+                },
                 "input_event_count": self.diagnostics.input_event_count,
                 "clustered_event_count": self.diagnostics.clustered_event_count,
                 "engagement_event_count": self.diagnostics.engagement_event_count,
@@ -132,7 +137,7 @@ def build_combat_events(match: MatchRecord, semantic: SemanticParseResult, clock
 
     def location(net_id: int | None, time_ms: int) -> tuple[float | None, float | None]:
         sample = positions.at(net_id, time_ms)
-        return sample.map_xz if sample is not None else (None, None)
+        return (sample.map_xz if sample is not None else None) or (None, None)
 
     for index, shot in enumerate(semantic.shots):
         x = z = None
@@ -140,8 +145,10 @@ def build_combat_events(match: MatchRecord, semantic: SemanticParseResult, clock
             x, z = location(shot.target_net_id, shot.stream_time_ms)
         if (x is None or z is None) and shot.target_point is not None:
             x, z = shot.target_point[0], -shot.target_point[2]
-        if x is None or z is None:
-            x, z = location(shot.shooter_net_id, shot.stream_time_ms)
+        source_x, source_z = location(shot.shooter_net_id, shot.stream_time_ms)
+        source_is_fallback = x is None or z is None
+        if source_is_fallback:
+            x, z = source_x, source_z
         actor_team, actor_cost = context(shot.shooter_net_id)
         victim_team, victim_cost = context(shot.target_net_id)
         events.append(EngagementEvent(
@@ -149,6 +156,7 @@ def build_combat_events(match: MatchRecord, semantic: SemanticParseResult, clock
             actor_net_id=shot.shooter_net_id, x=x, z=z, actor_team=actor_team,
             actor_cost=actor_cost, victim_net_id=shot.target_net_id,
             victim_team=victim_team, victim_cost=victim_cost, event_type="shot",
+            source_x=source_x, source_z=source_z, source_is_fallback=source_is_fallback,
         ))
 
     for index, damage in enumerate(semantic.damages):
@@ -161,7 +169,7 @@ def build_combat_events(match: MatchRecord, semantic: SemanticParseResult, clock
         ))
 
     for index, death in enumerate(match.unit_deaths):
-        if death.time_unix is None:
+        if death.time_unix is None or clock.fight_start_unix is None:
             continue
         time_ms = clock.unix_to_stream_ms(death.time_unix)
         x, z = location(death.victim_net_id, time_ms)
@@ -330,4 +338,5 @@ def analyze_combat(
             assigned_stock_decrease_kg=sum(item.supply_burned_kg for item in final),
             assignment_radius_m=supply_assignment_radius_m,
         ),
+        config=config,
     )

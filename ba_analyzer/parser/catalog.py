@@ -9,6 +9,19 @@ from typing import Any
 from ba_analyzer.terrain.maps import _atomic_write, fetch_github_file
 
 
+_UNIT_ALIASES = {
+    "m1a": ("艾布拉姆斯", "M1"),
+    "bradley": ("布雷德利",),
+    "leopard 2": ("豹2",),
+    "hornet": ("大黄蜂", "F18"),
+    "apache": ("阿帕奇", "AH64"),
+    "patriot": ("爱国者",),
+    "stinger": ("毒刺",),
+    "milan": ("米兰",),
+    "igla": ("针式",),
+}
+
+
 class StaticCatalog:
     def __init__(self, root: str | Path = "assets/tables"):
         self.root = Path(root).expanduser().resolve()
@@ -79,9 +92,15 @@ class StaticCatalog:
 
     def unit_meta(self, unit_type_id: int) -> dict[str, Any]:
         unit = self.units.get(unit_type_id, {})
+        name = self.unit_name(unit_type_id)
+        aliases = [alias for fragment, names in _UNIT_ALIASES.items() if fragment in name.lower()
+                   for alias in names]
+        if name.startswith("Leopard "):
+            aliases.append(name.replace("Leopard ", "豹"))
         return {
             "id": unit_type_id,
-            "name": self.unit_name(unit_type_id),
+            "name": name,
+            "search_aliases": aliases,
             "category": unit.get("cat"),
             "role": unit.get("role"),
             "type": unit.get("type"),

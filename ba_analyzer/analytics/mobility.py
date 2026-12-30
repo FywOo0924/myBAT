@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from ba_analyzer.parser.catalog import StaticCatalog
@@ -42,6 +42,8 @@ class EntryTiming:
     nav_method: str | None
     delay_vs_nav_s: float | None
     alerts: tuple[str, ...]
+    path: tuple[tuple[float, float, float], ...] = ()
+    baseline_note: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return self.__dict__
@@ -84,6 +86,8 @@ class MobilityAnalysis:
 
 
 def point_in_polygon(x: float, z: float, polygon: list[list[float]]) -> bool:
+    if len(polygon) < 3:
+        return False
     inside = False
     previous = polygon[-1]
     for current in polygon:
@@ -201,12 +205,18 @@ def analyze_mobility(
                 approach_speed = (500.0 - max(0.0, remaining)) / approach_time * 3.6
             nav_eta = nav_delay = None
             nav_method = None
-            if router is not None and road_kph > 0:
+            elapsed = entry_s - spawn_s
+            measured_speed = traveled / elapsed * 3.6 if elapsed > 0 else 0
+            transport_possible = road_kph > 0 and measured_speed > 1.25 * max(road_kph, offroad_kph)
+            if router is not None and road_kph > 0 and not transport_possible:
                 estimate = router.estimate(spawn.map_xz, entry_sample.map_xz, road_kph, offroad_kph)
                 if estimate is not None:
                     seconds, nav_method = estimate
                     nav_eta = spawn_s + seconds
                     nav_delay = entry_s - nav_eta
+            observed_path = [sample for sample in positions if sample.stream_time_ms <= entry_sample.stream_time_ms]
+            path_step = max(1, len(observed_path) // 70)
+            path = observed_path[:-1:path_step] + [entry_sample]
             alerts = []
             if max_stationary >= 10:
                 alerts.append("long_stationary_before_entry")
@@ -214,7 +224,7 @@ def analyze_mobility(
                 alerts.append("excessive_idle_ratio_before_entry")
             if straight >= 200 and traveled / max(straight, 1.0) >= 1.8:
                 alerts.append("detour_or_terrain_route")
-            if road_kph > 0 and approach_speed is not None and approach_speed < 0.4 * offroad_kph and traveled >= 500:
+            if not transport_possible and road_kph > 0 and approach_speed is not None and approach_speed < 0.4 * offroad_kph and traveled >= 500:
                 alerts.append("slow_final_approach_possible_dismount")
             if nav_delay is not None and nav_delay >= 15 and not alerts:
                 alerts.append("late_entry_unallocated_delay")
@@ -244,6 +254,11 @@ def analyze_mobility(
                 nav_method=nav_method,
                 delay_vs_nav_s=nav_delay,
                 alerts=tuple(alerts),
+                path=tuple((clock.battle_time_s(point.stream_time_ms), *point.map_xz) for point in path),
+                baseline_note=("Observed movement exceeds the standalone speed profile; transport or a "
+                               "position discontinuity is possible." if transport_possible else
+                               "Standalone movement estimate using the static speed profile."),
+
             ))
         entries.sort(key=lambda entry: (entry.entry_s, entry.unit_net_id))
         capture = captures.get(uid)
@@ -252,7 +267,7 @@ def analyze_mobility(
             zone_name=str(zone["name"]),
             first_capture_s=clock.battle_time_s(capture.stream_time_ms) if capture else None,
             capturing_player_id=capture.player_id if capture else None,
-            capturing_team_id=teams.get(capture.player_id) if capture else None,
+            capturing_team_id=capture.owner_team if capture else None,
             first_entries=tuple(entries[:max_entries_per_zone]),
         ))
     return MobilityAnalysis(

@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import sqlite3
 from collections.abc import Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
 from typing import Any
 
 from ba_analyzer.analytics.combat import CombatAnalysis
@@ -14,6 +16,10 @@ from ba_analyzer.analytics.roi import ROIAnalysis
 from ba_analyzer.parser.clock import ClockCalibration
 from ba_analyzer.parser.model_parser import MatchRecord
 from ba_analyzer.parser.semantic import SemanticParseResult, compact_positions
+
+
+SCHEMA_VERSION = 7
+ANALYSIS_VERSION = 2
 
 
 class ReplayRepository:
@@ -26,16 +32,37 @@ class ReplayRepository:
         self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute("PRAGMA synchronous = NORMAL")
         current_version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
-        if current_version > 6:
+        if current_version > SCHEMA_VERSION:
             self.connection.close()
-            raise RuntimeError(f"Database schema v{current_version} is newer than supported v6")
-        schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-        self.connection.executescript(schema)
-        self._migrate_clock_columns()
-        self._migrate_semantic_columns()
-        self._migrate_engagement_columns()
-        if current_version < 6:
-            self.connection.execute("PRAGMA user_version = 6")
+            raise RuntimeError(f"Database schema v{current_version} is newer than supported v{SCHEMA_VERSION}")
+        self._atomic_import = False
+        if current_version < SCHEMA_VERSION:
+            schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+            self.connection.executescript(schema)
+            with self.atomic_import():
+                self._migrate_clock_columns()
+                self._migrate_semantic_columns()
+                self._migrate_engagement_columns()
+                columns = {row[1] for row in self.connection.execute("PRAGMA table_info(engagement_events)")}
+                if "detail_json" not in columns:
+                    self.connection.execute("ALTER TABLE engagement_events ADD COLUMN detail_json TEXT")
+                damage_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(damage_events)")}
+                if "attributed_shot_idx" not in damage_columns:
+                    self.connection.execute("ALTER TABLE damage_events ADD COLUMN attributed_shot_idx INTEGER")
+                self.connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @contextmanager
+    def atomic_import(self):
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self._atomic_import = True
+            try:
+                yield
+            finally:
+                self._atomic_import = False
+
+    def _transaction(self):
+        return nullcontext() if self._atomic_import else self.connection
 
     def _migrate_clock_columns(self) -> None:
         """Non-destructive migration for databases created by schema version 1."""
@@ -48,7 +75,7 @@ class ReplayRepository:
             "stream_duration_s": "REAL",
             "clock_duration_delta_s": "REAL",
         }
-        with self.connection:
+        with self._transaction():
             for name, sql_type in additions.items():
                 if name not in columns:
                     self.connection.execute(f"ALTER TABLE matches ADD COLUMN {name} {sql_type}")
@@ -58,7 +85,7 @@ class ReplayRepository:
             row[1] for row in self.connection.execute("PRAGMA table_info(semantic_entities)").fetchall()
         }
         if "option_ids_json" not in columns:
-            with self.connection:
+            with self._transaction():
                 self.connection.execute(
                     "ALTER TABLE semantic_entities ADD COLUMN option_ids_json TEXT NOT NULL DEFAULT '[]'"
                 )
@@ -68,7 +95,7 @@ class ReplayRepository:
             row[1] for row in self.connection.execute("PRAGMA table_info(engagements)").fetchall()
         }
         if "engagement_key" not in columns:
-            with self.connection:
+            with self._transaction():
                 self.connection.execute(
                     "ALTER TABLE engagements ADD COLUMN engagement_key TEXT NOT NULL DEFAULT ''"
                 )
@@ -90,7 +117,7 @@ class ReplayRepository:
 
     def import_match(self, match: MatchRecord, replay_sha256: str) -> None:
         """Idempotently replace one fight and its owned rows in one transaction."""
-        with self.connection:
+        with self._transaction():
             self.connection.execute("DELETE FROM matches WHERE fight_id = ?", (match.fight_id,))
             self.connection.execute(
                 """
@@ -171,7 +198,7 @@ class ReplayRepository:
 
     def set_zero_value_flags(self, fight_id: int, net_ids: set[int]) -> None:
         """Store the current heuristic result without changing the source statistics."""
-        with self.connection:
+        with self._transaction():
             self.connection.execute(
                 "UPDATE unit_lifecycles SET is_zero_value_death = 0 WHERE fight_id = ?",
                 (fight_id,),
@@ -183,7 +210,7 @@ class ReplayRepository:
             )
 
     def set_clock_calibration(self, fight_id: int, clock: Mapping[str, Any]) -> None:
-        with self.connection:
+        with self._transaction():
             self.connection.execute(
                 """UPDATE matches SET battle_start_stream_ms = ?, clock_source = ?,
                    stream_duration_s = ?, clock_duration_delta_s = ? WHERE fight_id = ?""",
@@ -206,7 +233,7 @@ class ReplayRepository:
             return None if zero_ms is None else (stream_time_ms - zero_ms) / 1000.0
 
         position_count = 0
-        with self.connection:
+        with self._transaction():
             self.connection.execute("DELETE FROM semantic_entities WHERE fight_id = ?", (fight_id,))
             self.connection.execute("DELETE FROM objective_events WHERE fight_id = ?", (fight_id,))
             self.connection.execute("DELETE FROM shot_events WHERE fight_id = ?", (fight_id,))
@@ -333,9 +360,11 @@ class ReplayRepository:
         combat: CombatAnalysis,
         roi: ROIAnalysis,
         clock: ClockCalibration,
+        *,
+        extra_diagnostics: Mapping[str, Any] | None = None,
     ) -> dict[str, int]:
         """Persist the versioned v0.1b analysis and its evidence references."""
-        with self.connection:
+        with self._transaction():
             for table in ("analysis_runs", "opening_summaries", "opening_purchases", "roi_estimates", "engagement_events", "engagements"):
                 self.connection.execute(f"DELETE FROM {table} WHERE fight_id = ?", (fight_id,))
             self.connection.executemany(
@@ -399,9 +428,16 @@ class ReplayRepository:
                     ),
                 )
                 self.connection.executemany(
-                    "INSERT INTO engagement_events (fight_id, engagement_key, event_id, event_type) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO engagement_events (fight_id, engagement_key, event_id, event_type, detail_json) VALUES (?, ?, ?, ?, ?)",
                     [
-                        (fight_id, engagement.engagement_id, event.event_id, event.event_type)
+                        (
+                            fight_id, engagement.engagement_id, event.event_id, event.event_type,
+                            json.dumps({
+                                **asdict(event), "battle_s": clock.battle_time_s(event.stream_time_ms),
+                                "map_x": event.x, "map_z": event.z,
+                                "unit_net_id": event.actor_net_id, "target_net_id": event.victim_net_id,
+                            }),
+                        )
                         for event in engagement.events
                     ],
                 )
@@ -442,7 +478,15 @@ class ReplayRepository:
                     for value in roi.units.values()
                 ],
             )
+            self.connection.executemany(
+                """UPDATE damage_events SET attacker_net_id = ?, attribution_confidence = ?,
+                   attribution_method = 'nearest_targeted_shot', attributed_shot_idx = ?
+                   WHERE fight_id = ? AND event_idx = ?""",
+                [(item.attacker_net_id, item.confidence, item.shot_index, fight_id, item.damage_index)
+                 for item in roi.attributions],
+            )
             diagnostics = {
+                **(extra_diagnostics or {}),
                 "opening": {
                     "ghost_count": opening.ghost_count,
                     "linked_ghost_count": opening.linked_ghost_count,
@@ -465,7 +509,7 @@ class ReplayRepository:
                    engagement_count, roi_attribution_count, diagnostics_json
                    ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    fight_id, 1, opening.ghost_count, opening.linked_ghost_count,
+                    fight_id, ANALYSIS_VERSION, opening.ghost_count, opening.linked_ghost_count,
                     len(combat.engagements), len(roi.attributions), json.dumps(diagnostics),
                 ),
             )
@@ -511,6 +555,25 @@ class ReplayRepository:
         ).fetchall()
         return [json.loads(row[0]) for row in rows]
 
+    def get_engagement_result(self, fight_id: int, engagement_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT detail_json FROM engagements WHERE fight_id = ? AND engagement_key = ?",
+            (fight_id, engagement_id),
+        ).fetchone()
+        if row is None:
+            return None
+        result = json.loads(row[0])
+        events = self.connection.execute(
+            """SELECT detail_json FROM engagement_events
+               WHERE fight_id = ? AND engagement_key = ? AND detail_json IS NOT NULL""",
+            (fight_id, engagement_id),
+        )
+        result["events"] = sorted(
+            (json.loads(event[0]) for event in events),
+            key=lambda event: (event["stream_time_ms"], event["event_id"]),
+        )
+        return result
+
     def list_roi_results(self, fight_id: int, player_id: int | None = None) -> list[dict[str, Any]]:
         if player_id is None:
             rows = self.connection.execute(
@@ -533,6 +596,19 @@ class ReplayRepository:
             item["warnings"] = json.loads(item.pop("warnings_json"))
             results.append(item)
         return results
+
+    def list_roi_evidence(self, fight_id: int, net_id: int) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT d.event_idx AS damage_idx, d.victim_net_id, d.amount, d.battle_s,
+                      d.attribution_confidence, d.attribution_method, s.event_idx AS shot_idx,
+                      s.battle_s AS shot_s, s.ammo_id
+               FROM damage_events d JOIN shot_events s
+                   ON s.fight_id = d.fight_id AND s.event_idx = d.attributed_shot_idx
+               WHERE d.fight_id = ? AND d.attacker_net_id = ?
+               ORDER BY d.stream_time_ms, d.event_idx""",
+            (fight_id, net_id),
+        )
+        return [dict(row) for row in rows]
 
     def get_analysis_run(self, fight_id: int) -> dict[str, Any] | None:
         row = self.connection.execute("SELECT * FROM analysis_runs WHERE fight_id = ?", (fight_id,)).fetchone()
@@ -567,25 +643,25 @@ class ReplayRepository:
         if zero_ms is None:
             return []
         stream_ms = round(zero_ms + battle_s * 1000)
-        params: list[Any] = [fight_id, stream_ms, fight_id, entity_kind, stream_ms, stream_ms]
+        params: list[Any] = [stream_ms, fight_id, entity_kind, stream_ms, stream_ms, battle_s]
         owner_filter = ""
         if player_id is not None:
             owner_filter = " AND e.owner_player_id = ?"
             params.append(player_id)
         rows = self.connection.execute(
-            f"""WITH ranked AS (
-                SELECT p.*, ROW_NUMBER() OVER (
-                    PARTITION BY p.net_id ORDER BY p.stream_time_ms DESC, p.sample_idx DESC
-                ) AS rn
-                FROM semantic_positions p
-                WHERE p.fight_id = ? AND p.stream_time_ms <= ?
-            )
-            SELECT e.net_id, e.entity_kind, e.owner_player_id, e.unit_type_id,
+            f"""SELECT e.net_id, e.entity_kind, e.owner_player_id, e.unit_type_id,
                    r.stream_time_ms, r.battle_s, r.x, r.y, r.z
-            FROM ranked r
-            JOIN semantic_entities e ON e.fight_id = r.fight_id AND e.net_id = r.net_id
-            WHERE r.rn = 1 AND e.fight_id = ? AND e.entity_kind = ?
-              AND e.born_stream_ms <= ? AND (e.end_stream_ms IS NULL OR e.end_stream_ms >= ?)
+            FROM semantic_entities e
+            JOIN semantic_positions r ON r.fight_id = e.fight_id AND r.net_id = e.net_id
+               AND r.sample_idx = (
+                   SELECT p.sample_idx FROM semantic_positions p
+                   WHERE p.fight_id = e.fight_id AND p.net_id = e.net_id AND p.stream_time_ms <= ?
+                   ORDER BY p.stream_time_ms DESC, p.sample_idx DESC LIMIT 1
+               )
+            LEFT JOIN unit_lifecycles u ON u.fight_id = e.fight_id AND u.net_id = e.net_id
+            WHERE e.fight_id = ? AND e.entity_kind = ?
+              AND e.born_stream_ms <= ? AND (e.end_stream_ms IS NULL OR e.end_stream_ms > ?)
+              AND (u.remove_reason IS NULL OR u.remove_reason <> 'killed' OR u.death_s IS NULL OR u.death_s > ?)
               AND r.parent_net_id IS NULL AND r.x IS NOT NULL AND r.z IS NOT NULL
               {owner_filter}
             ORDER BY e.net_id""",
@@ -615,11 +691,11 @@ class ReplayRepository:
             LEFT JOIN unit_lifecycles killer
               ON killer.fight_id = t.fight_id AND killer.net_id = t.killer_net_id
             LEFT JOIN semantic_positions p
-              ON p.fight_id = t.fight_id AND p.net_id = t.victim_net_id
+              ON p.fight_id = t.fight_id AND p.net_id = t.victim_net_id AND p.parent_net_id IS NULL
              AND p.sample_idx = (
                  SELECT p2.sample_idx FROM semantic_positions p2
                  WHERE p2.fight_id = t.fight_id AND p2.net_id = t.victim_net_id
-                   AND p2.stream_time_ms <= t.stream_time_ms AND p2.parent_net_id IS NULL
+                   AND p2.stream_time_ms <= t.stream_time_ms
                  ORDER BY p2.stream_time_ms DESC, p2.sample_idx DESC LIMIT 1
              )
             ORDER BY t.time_unix, t.death_idx""",
