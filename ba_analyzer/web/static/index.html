@@ -7,53 +7,120 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-  <header>
-    <div><span class="eyebrow">BROKEN ARROW / LOCAL INTELLIGENCE</span><h1>战术复盘台</h1></div>
-    <div id="health" class="status">正在连接本地数据库…</div>
+  <header class="site-header">
+    <div><span class="eyebrow">BA ANALYZER</span><h1>战术复盘台</h1></div>
+    <div class="header-actions">
+      <label id="importDrop" class="import-drop" for="replayFile">
+        <span>导入回放</span>
+        <small>选择或拖入多个 .replay.zip</small>
+      </label>
+      <input id="replayFile" class="sr-only file-input" type="file" accept=".zip,application/zip" multiple>
+      <div id="health" class="status" role="status">正在连接本地数据库…</div>
+    </div>
   </header>
   <main>
-    <section class="controls panel">
-      <label>对局<select id="matchSelect"></select></label>
-      <label>分析视角<select id="playerSelect"><option value="">全部玩家</option></select></label>
-      <button id="playBtn" type="button">▶ 播放</button>
-      <label class="time-control">时间 <span id="timeLabel">00:00</span>
-        <input id="timeSlider" type="range" min="-60" max="0" step="0.1" value="0">
-      </label>
-    </section>
-    <div id="error" class="error" hidden></div>
-    <section id="cards" class="cards"></section>
-    <div class="workspace">
-      <section class="panel map-panel">
-        <div class="panel-title"><h2>2D 战术态势</h2><span>圆圈：存活单位 · ×：近 20 秒阵亡 · 多边形：目标区</span></div>
-        <canvas id="mapCanvas"></canvas>
-        <div class="legend"><span class="alpha">● Alpha</span><span class="bravo">● Bravo</span><span>点击白给记录可跳转时间</span></div>
+    <div id="error" class="error" role="alert" hidden></div>
+    <div id="importStatus" class="notice" role="status" hidden></div>
+    <section id="emptyLibrary" class="panel empty" hidden>导入一个本地回放以开始复盘。</section>
+    <div id="reviewWorkspace" hidden>
+      <section class="controls panel" aria-label="回放控制">
+        <label>对局<select id="matchSelect"></select></label>
+        <label>分析视角<select id="playerSelect"></select></label>
+        <label>筛选单位<input id="unitSearch" type="search" placeholder="型号、职责或简称"></label>
+        <div class="play-controls">
+          <button id="backBtn" type="button" aria-label="后退 10 秒">−10 秒</button>
+          <button id="playBtn" type="button" aria-label="播放回放">▶ 播放</button>
+        </div>
+        <label class="time-control">时间 <output id="timeLabel" for="timeSlider">00:00</output>
+          <input id="timeSlider" type="range" min="-60" max="0" step="0.1" value="0">
+        </label>
       </section>
-      <aside class="panel zero-panel">
-        <div class="panel-title"><h2>零输出白给</h2><span>可配置启发式</span></div>
-        <div id="zeroList" class="zero-list"></div>
-      </aside>
+
+      <section class="panel review-panel" aria-labelledby="reviewTitle">
+        <div class="panel-title">
+          <div><h2 id="reviewTitle">个人复盘</h2><p id="reviewContext" class="subtle"></p></div>
+          <span id="reviewStatus" role="status"></span>
+        </div>
+        <div id="moments" class="moment-grid"></div>
+        <div id="reviewHighlights" class="highlights"></div>
+        <details class="provenance">
+          <summary>数据来源与覆盖</summary>
+          <div id="provenanceDetails"></div>
+        </details>
+      </section>
+
+      <div class="workspace">
+        <section class="panel map-panel" id="mapPanel">
+          <div class="panel-title"><h2>2D 战术态势</h2><span id="mapFocusLabel"></span></div>
+          <canvas id="mapCanvas" aria-label="回放战术地图"></canvas>
+          <div class="legend"><span class="alpha">● Alpha</span><span class="bravo">● Bravo</span><span>描边为所选玩家</span><span>× 近 20 秒阵亡</span><span class="accent">⊕ 当前证据位置</span></div>
+          <p id="mapStatus" class="subtle" role="status" hidden></p>
+          <div class="panel-title timeline-title"><h3>战损与占点时间轴</h3><span>点击跳转 · 金色为书签</span></div>
+          <canvas id="timelineCanvas" aria-label="战损与占点时间轴"></canvas>
+        </section>
+
+        <aside class="panel bookmark-panel" id="bookmarkPanel">
+          <div class="panel-title"><h2>复盘书签</h2><button id="exportNotes" type="button">导出 JSON</button></div>
+          <form id="bookmarkForm">
+            <label for="bookmarkNote"><span id="bookmarkTime"></span></label>
+            <textarea id="bookmarkNote" placeholder="记录想复查的指令或下一局要试的做法" rows="3" maxlength="2000"></textarea>
+            <div class="actions">
+              <button id="saveBookmark" type="submit" class="primary">保存书签</button>
+              <button id="cancelBookmark" type="button" hidden>取消</button>
+            </div>
+          </form>
+          <p id="storageStatus" class="subtle" role="status"></p>
+          <div id="bookmarkList"></div>
+        </aside>
+      </div>
+
+      <section class="panel">
+        <div class="panel-title"><h2>短时零伤害战损</h2><span id="lossContext"></span></div>
+        <p class="subtle">默认筛选花费至少 150 点、出生后 45 秒内阵亡且无伤害或击毁记录的单位。运输、侦察、补给或防空单位的贡献可能体现在伤害之外，可逐条标注。</p>
+        <div class="table-wrap scroll-table"><table><thead><tr><th>单位 / 角色</th><th>成本</th><th>存活</th><th>伤害</th><th>阵亡时间</th><th>复盘标注</th></tr></thead><tbody id="zeroList"></tbody></table></div>
+        <div class="survival">
+          <div class="panel-title"><h3>单位存活分布</h3><label>兵种<select id="survivalType"></select></label></div>
+          <div id="survivalChart"></div>
+        </div>
+      </section>
+
+      <section class="panel" id="coveragePanel">
+        <div class="panel-title"><h2>协同与覆盖风险</h2><span id="coverageStatus" role="status"></span></div>
+        <p class="subtle">依据回放位置和模型假设估算。游戏中的点亮、交战与武器可用状态需回看确认。</p>
+        <div id="coverageAlerts" class="evidence-list"></div>
+        <details class="provenance"><summary>覆盖模型与样本</summary><div id="coverageDetails"></div></details>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title"><h2>开局谱与制空交换</h2><span>回放出兵指令 · 空战结果限前 2 分钟</span></div>
+        <div id="openingSummary" class="opening-summary"></div>
+        <div class="table-wrap scroll-table"><table><thead><tr><th>指令</th><th>玩家</th><th>单位</th><th>类别 / 角色</th><th>成本</th><th>出生</th><th>成本依据</th></tr></thead><tbody id="openingRows"></tbody></table></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title"><h2>首波机动与占点</h2><span id="mobilityStatus"></span></div>
+        <div id="mobilityWarnings"></div>
+        <div class="table-wrap scroll-table"><table><thead><tr><th>抵达</th><th>目标区 / 首占</th><th>单位</th><th>实测用时 / 路程</th><th>参考时刻</th><th>证据</th></tr></thead><tbody id="mobilityRows"></tbody></table></div>
+      </section>
+
+      <section class="panel" id="engagementPanel">
+        <div class="panel-title"><h2>局部交战账单</h2><span>按总战损排序 · 补给按时空邻近估算</span></div>
+        <div id="engagementDetail" class="evidence-detail" hidden></div>
+        <div class="table-wrap scroll-table"><table><thead><tr><th>时间</th><th>目标区</th><th>事件</th><th>Alpha 参战 / 损失</th><th>Bravo 参战 / 损失</th><th>Alpha 净交换</th><th>补给 kg</th><th>易手</th></tr></thead><tbody id="engagementRows"></tbody></table></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title"><h2>估算经济 ROI</h2><label>汇总口径<select id="roiView"><option value="type">按单位型号</option><option value="unit">按单位实例</option></select></label></div>
+        <p class="subtle">ROI 为估算伤害价值除以净投入。净投入按出兵及改装成本加上已校准的补给折算，扣除可归因的退场返还。击毁价值单列，直接归因覆盖用于判断估算可靠度。侦察、占点、护送和拒止等价值可能未计入。</p>
+        <div id="roiDetail" class="evidence-detail" hidden></div>
+        <div class="table-wrap scroll-table"><table><thead><tr><th>单位 / 角色</th><th>购入 + 补给 − 返还</th><th>净投入</th><th>伤害价值<br>直接 + 残余</th><th>估算 ROI</th><th>直接 ROI</th><th>直接覆盖</th><th>击毁 / 价值</th><th>方法提示</th></tr></thead><tbody id="roiRows"></tbody></table></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-title"><h2>玩家战报</h2></div>
+        <div class="table-wrap"><table><thead><tr><th>玩家</th><th>阵营 / 国家</th><th>专精</th><th>击毁 / 损失</th><th>伤害</th><th>占点</th><th>补给</th><th>ELO</th></tr></thead><tbody id="playerRows"></tbody></table></div>
+      </section>
     </div>
-    <section class="panel">
-      <div class="panel-title"><h2>战损与占点时间轴</h2><span>点击时间轴跳转</span></div>
-      <canvas id="timelineCanvas"></canvas>
-    </section>
-    <section class="panel">
-      <div class="panel-title"><h2>开局谱与制空门票</h2><span>GhostRoot 真实指令 · 前 2 分钟空军交换 ≠ ROI</span></div>
-      <div id="openingSummary" class="chips"></div>
-      <div class="table-wrap scroll-table"><table><thead><tr><th>指令</th><th>玩家</th><th>单位</th><th>类别 / 角色</th><th>成本</th><th>出生</th><th>成本依据</th></tr></thead><tbody id="openingRows"></tbody></table></div>
-    </section>
-    <section class="panel">
-      <div class="panel-title"><h2>局部交战账单</h2><span>按战损排序 · 点击行跳转 · 补给为就近分配估算</span></div>
-      <div class="table-wrap scroll-table"><table><thead><tr><th>时间</th><th>目标区</th><th>事件</th><th>Alpha 损失</th><th>Bravo 损失</th><th>Alpha 净交换</th><th>补给 kg</th><th>易手</th></tr></thead><tbody id="engagementRows"></tbody></table></div>
-    </section>
-    <section class="panel">
-      <div class="panel-title"><h2>估算经济 ROI</h2><span>直接归因 + 残余估算 · 击杀不重复计入 · 数值越高未必等于战术正确</span></div>
-      <div class="table-wrap scroll-table"><table><thead><tr><th>单位</th><th>成本 / 净投入</th><th>估算伤害价值</th><th>估算 ROI</th><th>直接 ROI</th><th>直接覆盖</th><th>击毁 / 价值</th><th>方法提示</th></tr></thead><tbody id="roiRows"></tbody></table></div>
-    </section>
-    <section class="panel">
-      <div class="panel-title"><h2>玩家战报</h2><span>专精 / 击毁损失 / 伤害 / 补给 / ELO</span></div>
-      <div class="table-wrap"><table><thead><tr><th>玩家</th><th>阵营</th><th>专精</th><th>K / D</th><th>伤害</th><th>补给</th><th>ELO</th></tr></thead><tbody id="playerRows"></tbody></table></div>
-    </section>
   </main>
   <script src="/static/app.js"></script>
 </body>

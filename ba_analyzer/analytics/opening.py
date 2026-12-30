@@ -51,6 +51,7 @@ class AirTax:
     transport_helicopter_sorties: int = 0
     transport_helicopter_losses: int = 0
     unmatched_air_purchases: int = 0
+    unknown_transport_outcomes: int = 0
 
     @property
     def net_exchange(self) -> int:
@@ -58,9 +59,8 @@ class AirTax:
 
     @property
     def transport_survival_rate(self) -> float | None:
-        if not self.transport_helicopter_sorties:
-            return None
-        return 1.0 - self.transport_helicopter_losses / self.transport_helicopter_sorties
+        observed = self.transport_helicopter_sorties - self.unknown_transport_outcomes
+        return 1.0 - self.transport_helicopter_losses / observed if observed else None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -246,19 +246,21 @@ def analyze_opening(
         air_ids = {
             purchase.linked_unit_net_id: purchase for purchase in purchases
             if purchase.linked_unit_net_id is not None and purchase.category in {"Air", "Helicopters"}
+            and purchase.command_s <= config.air_window_s
+            and purchase.spawn_s is not None and purchase.spawn_s <= config.air_window_s
         }
         air_kill_value = 0
         for death in deaths:
             if death.time_unix is None or match.start_time_unix is None:
                 continue
-            if death.time_unix - match.start_time_unix > config.air_window_s:
+            if not 0 <= death.time_unix - match.start_time_unix <= config.air_window_s:
                 continue
             if death.killer_net_id in air_ids and death.victim_net_id in units:
                 air_kill_value += units[death.victim_net_id].cost
         fixed_cost = helicopter_cost = fixed_loss = helicopter_loss = 0
-        losses = transport_sorties = transport_losses = unmatched_air = 0
+        losses = transport_sorties = transport_losses = unmatched_air = unknown_transport = 0
         for purchase in purchases:
-            if purchase.category not in {"Air", "Helicopters"}:
+            if purchase.category not in {"Air", "Helicopters"} or purchase.command_s > config.air_window_s:
                 continue
             if purchase.category == "Air":
                 fixed_cost += purchase.cost
@@ -266,8 +268,9 @@ def analyze_opening(
                 helicopter_cost += purchase.cost
             if purchase.role == "Transport Helicopter":
                 transport_sorties += 1
-            if purchase.linked_unit_net_id is None:
-                unmatched_air += 1
+            if purchase.linked_unit_net_id not in air_ids:
+                unmatched_air += int(purchase.linked_unit_net_id is None)
+                unknown_transport += int(purchase.role == "Transport Helicopter")
                 continue
             unit = units[purchase.linked_unit_net_id]
             died_early = bool(
@@ -293,6 +296,7 @@ def analyze_opening(
             transport_helicopter_sorties=transport_sorties,
             transport_helicopter_losses=transport_losses,
             unmatched_air_purchases=unmatched_air,
+            unknown_transport_outcomes=unknown_transport,
         )
         players[player.player_id] = PlayerOpening(
             player_id=player.player_id,

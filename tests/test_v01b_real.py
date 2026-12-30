@@ -15,6 +15,8 @@ from ba_analyzer.parser.model_parser import parse_match
 from ba_analyzer.parser.semantic import parse_semantic_stream
 from ba_analyzer.parser.stream_parser import iter_session_records
 from ba_analyzer.terrain.maps import MapLibrary
+from ba_analyzer.terrain.navigation_assets import NavigationLibrary
+from ba_analyzer.terrain.routing import Router, load_navigation
 
 
 SAMPLE = Path("samples/fight_10348003.replay.zip")
@@ -49,12 +51,15 @@ class V01BRealAnalysisTests(unittest.TestCase):
             fight_start_unix=cls.match.start_time_unix,
             declared_duration_s=cls.match.duration_s,
         )
-        cls.catalog = StaticCatalog().load()
+        try:
+            cls.catalog = StaticCatalog().load()
+            cls.map_info = MapLibrary().get(cls.match.map_scene).info
+        except FileNotFoundError as exc:
+            raise unittest.SkipTest("Run the assets command to cache the real replay map and unit tables") from exc
         cls.opening = analyze_opening(cls.match, cls.semantic, cls.catalog, cls.clock)
         cls.roi = analyze_roi(cls.match, cls.semantic, cls.catalog)
-        map_info = MapLibrary().get(cls.match.map_scene).info
-        cls.combat = analyze_combat(cls.match, cls.semantic, cls.clock, map_info=map_info)
-        cls.mobility = analyze_mobility(cls.match, cls.semantic, cls.catalog, cls.clock, map_info)
+        cls.combat = analyze_combat(cls.match, cls.semantic, cls.clock, map_info=cls.map_info)
+        cls.mobility = analyze_mobility(cls.match, cls.semantic, cls.catalog, cls.clock, cls.map_info)
 
     def test_opening_build_order_links_and_air_exchange(self) -> None:
         self.assertEqual(self.opening.ghost_count, 82)
@@ -102,6 +107,25 @@ class V01BRealAnalysisTests(unittest.TestCase):
         self.assertIsNotNone(zone_c.first_entries[0].straight_line_eta_s)
         self.assertIsNone(zone_c.first_entries[0].nav_eta_s)
         json.dumps(self.mobility.as_dict(), ensure_ascii=False)
+
+    def test_native_navigation_computes_estimates_from_real_map(self) -> None:
+        try:
+            asset = NavigationLibrary().get(self.match.map_scene)
+        except FileNotFoundError:
+            self.skipTest("Run the assets command to cache native navigation")
+        analysis = analyze_mobility(
+            self.match, self.semantic, self.catalog, self.clock, self.map_info,
+            router=Router(load_navigation(asset.graph_path)),
+        )
+        self.assertEqual(analysis.navigation_status, "native_graph_approximation")
+        self.assertEqual(analysis.entry_count, self.mobility.entry_count)
+        entries = [entry for objective in analysis.objectives for entry in objective.first_entries]
+        routed = [entry for entry in entries if entry.nav_eta_s is not None]
+        self.assertGreater(len(routed), 0)
+        for entry in routed:
+            self.assertGreaterEqual(entry.nav_eta_s, entry.spawn_s)
+            self.assertAlmostEqual(entry.delay_vs_nav_s, entry.entry_s - entry.nav_eta_s)
+        self.assertTrue(any(entry.baseline_note and "transport" in entry.baseline_note for entry in entries))
 
     def test_roi_attribution_and_no_kill_double_count(self) -> None:
         self.assertEqual(len(self.roi.attributions), 5094)

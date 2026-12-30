@@ -4,6 +4,8 @@ import importlib.util
 from pathlib import Path
 import unittest
 
+from ba_analyzer.storage.repository import ANALYSIS_VERSION
+
 
 SAMPLE_DB = Path("data/ba_analyzer.db")
 SAMPLE_MAP = Path("assets/maps/nuclearlenin/minimap.jpg")
@@ -53,7 +55,7 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(len(roi), 582)
         self.assertTrue(all("name" in row for row in roi))
         detail = self.client.get("/api/matches/10348003").json()
-        self.assertEqual(detail["analysis"]["analysis_version"], 1)
+        self.assertEqual(detail["analysis"]["analysis_version"], ANALYSIS_VERSION)
         self.assertIn("supply", detail["analysis"]["diagnostics"]["combat"])
 
     def test_timeline_positions_and_minimap(self) -> None:

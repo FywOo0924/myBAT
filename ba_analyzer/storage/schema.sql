@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS unit_lifecycles (
     base_cost INTEGER NOT NULL,
     supply_consumed REAL NOT NULL,
     supply_consumed_cost REAL,
-    refund_value INTEGER,
+    refund_value REAL,
     damage_dealt REAL NOT NULL,
     friendly_damage_dealt REAL NOT NULL,
     damage_received REAL NOT NULL,
@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS damage_events (
     attacker_net_id INTEGER,
     attribution_confidence REAL,
     attribution_method TEXT,
+    attributed_shot_idx INTEGER,
     PRIMARY KEY (fight_id, event_idx),
     FOREIGN KEY (fight_id) REFERENCES matches(fight_id) ON DELETE CASCADE
 );
@@ -235,7 +236,7 @@ CREATE TABLE IF NOT EXISTS roi_estimates (
     net_id INTEGER NOT NULL,
     owner_player_id INTEGER NOT NULL,
     cost INTEGER NOT NULL,
-    refund_value INTEGER NOT NULL,
+    refund_value REAL NOT NULL,
     supply_kg REAL NOT NULL,
     supply_cost_points REAL NOT NULL,
     net_investment REAL NOT NULL,
@@ -282,6 +283,7 @@ CREATE TABLE IF NOT EXISTS engagement_events (
     engagement_key TEXT NOT NULL,
     event_id TEXT NOT NULL,
     event_type TEXT NOT NULL,
+    detail_json TEXT,
     PRIMARY KEY (fight_id, engagement_key, event_id),
     FOREIGN KEY (fight_id) REFERENCES matches(fight_id) ON DELETE CASCADE
 );

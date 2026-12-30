@@ -284,7 +284,9 @@ class CoordinateTests(unittest.TestCase):
         nav_x, nav_y = scene_to_nav(scene_x, scene_z, map_height)
         self.assertAlmostEqual(nav_x, 5591.7)
         self.assertAlmostEqual(nav_y, 8619.2)
-        self.assertEqual(nav_to_scene(nav_x, nav_y, map_height), (scene_x, scene_z))
+        restored_x, restored_z = nav_to_scene(nav_x, nav_y, map_height)
+        self.assertAlmostEqual(restored_x, scene_x)
+        self.assertAlmostEqual(restored_z, scene_z)
         # Direct helper formula check, including a non-zero scene z.
         self.assertEqual(scene_to_nav(12.0, 34.0, 100.0), (12.0, 134.0))
         self.assertEqual(nav_to_scene(12.0, 134.0, 100.0), (12.0, 34.0))
@@ -427,7 +429,7 @@ class RouterTests(unittest.TestCase):
         self.assertIsNone(router.nearest_node((95.0, 95.0)))
         self.assertEqual(router.nearest_node((95.0, 10.0), radius=90.0), 1)
         self.assertEqual(
-            router.nearest_node((15.0, 90.0), scene=True), 0
+            router.nearest_node((15.0, -90.0), scene=True), 0
         )  # scene z=-90 -> nav y=10
         self.assertIsNone(router.nearest_node((95.0, 10.0), radius=5.0))
 
@@ -513,7 +515,7 @@ class OptionalRealFileTests(unittest.TestCase):
     def _candidate_paths():
         candidates = [
             Path("/tmp/ba-ref/sandbox-nuclear-navigation.bin"),
-            Path("assets/maps/nuclearlenin/navigation.bin"),
+            Path("assets/maps/navigation/nuclear-lenin/navigation.bin"),
             Path("exusiaiwei/ba-sandbox/public/maps/nuclearlenin/navigation.bin"),
         ]
         candidates.extend(sorted(Path("assets/maps").glob("*/navigation.bin")))
@@ -555,8 +557,8 @@ class OptionalRealFileTests(unittest.TestCase):
         self.assertAlmostEqual(result.estimated_seconds, 0.0)
 
     def test_real_spawn_snap_if_reference_map_present(self):
-        navigation_path = Path("/tmp/ba-ref/sandbox-nuclear-navigation.bin")
-        map_path = Path("/tmp/ba-ref/sandbox-nuclear-map.json")
+        navigation_path = Path("assets/maps/navigation/nuclear-lenin/navigation.bin")
+        map_path = navigation_path.with_name("map.json")
         if not (navigation_path.is_file() and map_path.is_file()):
             self.skipTest("Reference navigation/map pair not available")
         import json

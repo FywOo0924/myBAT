@@ -46,7 +46,7 @@ class UnitROI:
     net_id: int
     owner_player_id: int
     cost: int
-    refund_value: int
+    refund_value: float
     supply_kg: float
     supply_cost_points: float
     net_investment: float
@@ -142,13 +142,15 @@ def attribute_direct_damage(
         if shot.target_net_id is None or team(shot.shooter_net_id) is None:
             continue
         by_target.setdefault(shot.target_net_id, []).append((index, shot))
+    times_by_target = {target: [shot.stream_time_ms for _, shot in candidates]
+                       for target, candidates in by_target.items()}
     used_shots: set[int] = set()
     attributions: list[DamageAttribution] = []
     for damage_index, damage in enumerate(semantic.damages):
         candidates = by_target.get(damage.victim_net_id, [])
         if not candidates:
             continue
-        times = [shot.stream_time_ms for _, shot in candidates]
+        times = times_by_target[damage.victim_net_id]
         cursor = bisect_right(times, damage.stream_time_ms) - 1
         selected = None
         while cursor >= 0:
@@ -202,6 +204,15 @@ def analyze_roi(
             if victim:
                 kill_value_by_unit[death.killer_net_id] += victim.cost
 
+    refunds_by_player = {player.player_id: player.total_refunded_unit_score for player in match.players}
+    refunded_cost_by_player: dict[int, int] = {}
+    refunded_count_by_player: dict[int, int] = {}
+    for unit in match.units:
+        if unit.was_refunded:
+            owner = unit.owner_player_id
+            refunded_cost_by_player[owner] = refunded_cost_by_player.get(owner, 0) + unit.cost
+            refunded_count_by_player[owner] = refunded_count_by_player.get(owner, 0) + 1
+
     results: dict[int, UnitROI] = {}
     for unit in match.units:
         direct = by_attacker.get(unit.net_id, [])
@@ -214,17 +225,28 @@ def analyze_roi(
             residual_raw = max(0.0, reported - direct_hp)
             residual_value = residual_raw * effective_ratio * value_per_hp
         estimated_value = weighted_direct + residual_value
-        refund = unit.cost if unit.was_refunded else 0
+        refund = 0.0
+        refund_warning = None
+        if unit.was_refunded:
+            total = refunds_by_player.get(unit.owner_player_id, 0)
+            refunded_cost = refunded_cost_by_player.get(unit.owner_player_id, 0)
+            if total > 0 and refunded_cost > 0:
+                refund = total * unit.cost / refunded_cost
+                if refunded_count_by_player[unit.owner_player_id] > 1:
+                    refund_warning = ("refund_cost_reconciles_with_player_total" if total == refunded_cost
+                                      else "refund_allocated_from_player_total_by_cost")
+            else:
+                refund_warning = "refund_amount_unavailable"
         supply_cost = unit.supply_consumed * config.supply_points_per_kg
         net_investment = unit.cost + supply_cost - refund
-        roi = estimated_value / net_investment if net_investment > 0 else None
-        direct_roi = weighted_direct / net_investment if net_investment > 0 else None
-        warnings = []
+        roi = estimated_value / net_investment if net_investment > 1e-9 and refund_warning != "refund_amount_unavailable" else None
+        direct_roi = weighted_direct / net_investment if roi is not None and direct else None
+        warnings = [refund_warning] if refund_warning else []
         if config.supply_points_per_kg == 0 and unit.supply_consumed > 0:
             warnings.append("supply_kg_excluded_until_point_conversion_is_calibrated")
         if config.include_residual_estimate and residual_value > 0:
             warnings.append("residual_uses_match_average_hp_and_target_value_conversion")
-        if net_investment <= 0:
+        if net_investment <= 1e-9:
             warnings.append("fully_refunded_or_zero_net_investment_roi_undefined")
         results[unit.net_id] = UnitROI(
             net_id=unit.net_id,

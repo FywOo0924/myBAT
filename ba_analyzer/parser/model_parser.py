@@ -86,6 +86,7 @@ class UnitRecord:
     killed_count: int
     self_destruction: bool
     building_destroyed_count: int
+    combat_totals_known: bool = True
 
     @property
     def remove_reason(self) -> str:
@@ -292,6 +293,10 @@ def parse_match(bundle: ReplayBundle) -> MatchRecord:
                 killed_count=_as_int(stats.get("KilledCount")),
                 self_destruction=bool(stats.get("SelfDestruction", False)),
                 building_destroyed_count=_as_int(stats.get("BuildingDestroyedCount")),
+                combat_totals_known=(
+                    _optional_float(stats.get("TotalDamageDealt")) is not None
+                    and _optional_float(stats.get("KilledCount")) is not None
+                ),
             )
         )
     unit_records.sort(key=lambda item: (item.spawn_time_unix or 0, item.net_id))

@@ -1,4 +1,4 @@
-"""Command-line entry point for the v0.1a data trunk."""
+"""Command-line entry point for local replay analysis."""
 
 from __future__ import annotations
 
@@ -59,8 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("replay", type=Path)
         command.add_argument("--stream", action="store_true", help="Also decode and summarize session.bin")
         command.add_argument("--semantic", action="store_true", help="Decode/store spawns, positions, removals and objectives")
-        command.add_argument("--tactics", action="store_true", help="Run/store v0.1b opening, engagement and ROI analysis")
+        command.add_argument("--tactics", action="store_true", help="Run opening, mobility, engagement, ROI and coverage analysis")
         command.add_argument("--json", action="store_true", help="Print a machine-readable summary")
+        command.add_argument("--assets", type=Path, default=Path("assets"))
         if name == "import":
             command.add_argument("--db", type=Path, default=Path("data/ba_analyzer.db"))
     download = subparsers.add_parser("download", help="Download and validate a public replay by fight ID")
@@ -72,11 +73,18 @@ def build_parser() -> argparse.ArgumentParser:
     assets.add_argument("--maps-root", type=Path, default=Path("assets/maps"))
     assets.add_argument("--tables-root", type=Path, default=Path("assets/tables"))
     assets.add_argument("--heights", action="store_true", help="Also cache the terrain height grid")
-    serve = subparsers.add_parser("serve", help="Start the local read-only web dashboard")
+    prepare = subparsers.add_parser("prepare", help="Import replays and refresh outdated analyses")
+    prepare.add_argument("--db", type=Path, default=Path("data/ba_analyzer.db"))
+    prepare.add_argument("--assets", type=Path, default=Path("assets"))
+    prepare.add_argument("--replay", type=Path, action="append", default=[])
+    prepare.add_argument("--scan", action="store_true", help="Find local Windows replays")
+    serve = subparsers.add_parser("serve", help="Start the local replay dashboard")
     serve.add_argument("--db", type=Path, default=Path("data/ba_analyzer.db"))
     serve.add_argument("--assets", type=Path, default=Path("assets"))
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--open-browser", action="store_true")
+    serve.add_argument("--watch-replays", action="store_true", help="Automatically import new local Windows replays")
     return parser
 
 
@@ -88,11 +96,40 @@ def main(argv: list[str] | None = None) -> int:
         path = download_public_replay(args.fight_id, args.output_dir, overwrite=args.overwrite)
         print(path)
         return 0
+    if args.command == "prepare":
+        from ba_analyzer.setup_local import prepare_local
+
+        return prepare_local(args.db, args.assets, args.replay, scan=args.scan)
     if args.command == "serve":
+        import threading
         import uvicorn
         from ba_analyzer.web.api import create_app
 
-        uvicorn.run(create_app(args.db, assets_root=args.assets), host=args.host, port=args.port)
+        if args.open_browser:
+            import time
+            import urllib.request
+            import webbrowser
+
+            def open_when_ready() -> None:
+                url = f"http://127.0.0.1:{args.port}"
+                for _ in range(60):
+                    try:
+                        with urllib.request.urlopen(f"{url}/api/health", timeout=1):
+                            webbrowser.open(url)
+                            return
+                    except OSError:
+                        time.sleep(0.5)
+
+            threading.Thread(target=open_when_ready, daemon=True).start()
+        stop = threading.Event()
+        if args.watch_replays:
+            from ba_analyzer.setup_local import watch_replays
+
+            threading.Thread(target=watch_replays, args=(stop, args.db, args.assets), daemon=True).start()
+        try:
+            uvicorn.run(create_app(args.db, assets_root=args.assets), host=args.host, port=args.port)
+        finally:
+            stop.set()
         return 0
     if args.command == "assets":
         from ba_analyzer.parser.catalog import StaticCatalog
@@ -106,18 +143,26 @@ def main(argv: list[str] | None = None) -> int:
             result["map"] = asset.public_info()
             navigation = NavigationLibrary(args.maps_root / "navigation").get(args.scene, download=True)
             result["navigation"] = {"slug": navigation.slug, "path": str(navigation.graph_path)}
+            if args.heights:
+                from ba_analyzer.terrain.loader import TerrainLibrary
+
+                try:
+                    terrain = TerrainLibrary(args.maps_root / "terrain").get(args.scene, download=True)
+                    result["terrain"] = terrain.diagnostics()
+                except (ImportError, OSError, KeyError, ValueError) as exc:
+                    result["terrain"] = {"status": "unavailable", "reason": str(exc)}
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.command == "inspect":
         result = inspect_replay(
             args.replay, include_stream=args.stream, include_semantic=args.semantic,
-            include_tactics=args.tactics,
+            include_tactics=args.tactics, assets_root=args.assets,
         )
         imported_to = None
     else:
         result = import_replay(
             args.replay, args.db, include_stream=args.stream, include_semantic=args.semantic,
-            include_tactics=args.tactics,
+            include_tactics=args.tactics, assets_root=args.assets,
         )
         imported_to = args.db
     if args.json:
