@@ -199,6 +199,12 @@ CREATE TABLE IF NOT EXISTS analysis_runs (
     FOREIGN KEY (fight_id) REFERENCES matches(fight_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS unit_site_reports (
+    fight_id INTEGER PRIMARY KEY,
+    report_json TEXT NOT NULL,
+    FOREIGN KEY (fight_id) REFERENCES analysis_runs(fight_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS opening_summaries (
     fight_id INTEGER NOT NULL,
     player_id INTEGER NOT NULL,

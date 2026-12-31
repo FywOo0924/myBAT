@@ -8,12 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from ba_analyzer.analytics.combat import CombatAnalysis, analyze_combat
+from ba_analyzer.analytics.economy import analyze_economy
 from ba_analyzer.analytics.mobility import MobilityAnalysis, analyze_mobility
 from ba_analyzer.terrain.navigation_assets import NavigationLibrary
 from ba_analyzer.terrain.routing import Router, load_navigation
 from ba_analyzer import __version__
 from ba_analyzer.analytics.opening import OpeningAnalysis, OpeningConfig, analyze_opening
 from ba_analyzer.analytics.roi import ROIAnalysis, analyze_roi
+from ba_analyzer.analytics.unit_sites import analyze_sites
+from ba_analyzer.analytics.shoot_scoot import analyze_scoot
 from ba_analyzer.analytics.survival import find_zero_value_deaths
 from ba_analyzer.parser.catalog import StaticCatalog
 from ba_analyzer.terrain.maps import MapLibrary
@@ -32,6 +35,9 @@ class TacticsResult:
     roi: ROIAnalysis
     mobility: MobilityAnalysis
     coverage: dict[str, Any]
+    economy: dict[str, Any]
+    unit_sites: dict[str, Any]
+    scoot: dict[str, Any]
     provenance: dict[str, Any]
 
     def summary(self) -> dict[str, int]:
@@ -137,12 +143,16 @@ def _analyze_tactics(
         pass
     coverage = analyze_frontline(match, semantic, catalog, clock, map_info=map_info, terrain=terrain).as_dict()
     coverage["status"] = "terrain_estimate" if terrain else "proximity_only"
+    roi = analyze_roi(match, semantic, catalog)
     return TacticsResult(
         opening=analyze_opening(match, semantic, catalog, clock),
         combat=analyze_combat(match, semantic, clock, map_info=map_info),
-        roi=analyze_roi(match, semantic, catalog),
+        roi=roi,
+        scoot=analyze_scoot(match, semantic, clock, catalog),
+        unit_sites=analyze_sites(match, semantic, clock, catalog, roi),
         mobility=analyze_mobility(match, semantic, catalog, clock, map_info or {}, router=router),
         coverage=coverage,
+        economy=analyze_economy(match, semantic, clock, catalog),
         provenance={
             "parser_version": __version__, "catalog_version": catalog.game_version or None,
             "client_version": match.client_version, "assets_sha256": _fingerprints(file_paths),
@@ -219,8 +229,10 @@ def import_replay(
                     diagnostics.calibration,
                     extra_diagnostics={
                         "mobility": tactics.mobility.as_dict(), "coverage": tactics.coverage,
-                        "provenance": tactics.provenance,
+                        "provenance": tactics.provenance, "economy": tactics.economy,
+                        "scoot": tactics.scoot,
                     },
+                    unit_sites=tactics.unit_sites,
                 )
                 diagnostics.summary["tactics"] = tactics.summary()
     return ImportResult(

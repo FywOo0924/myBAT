@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import sqlite3
 from collections.abc import Mapping
@@ -18,8 +19,8 @@ from ba_analyzer.parser.model_parser import MatchRecord
 from ba_analyzer.parser.semantic import SemanticParseResult, compact_positions
 
 
-SCHEMA_VERSION = 7
-ANALYSIS_VERSION = 2
+SCHEMA_VERSION = 8
+ANALYSIS_VERSION = 6
 
 
 class ReplayRepository:
@@ -362,6 +363,7 @@ class ReplayRepository:
         clock: ClockCalibration,
         *,
         extra_diagnostics: Mapping[str, Any] | None = None,
+        unit_sites: Mapping[str, Any] | None = None,
     ) -> dict[str, int]:
         """Persist the versioned v0.1b analysis and its evidence references."""
         with self._transaction():
@@ -513,6 +515,11 @@ class ReplayRepository:
                     len(combat.engagements), len(roi.attributions), json.dumps(diagnostics),
                 ),
             )
+            if unit_sites is not None:
+                self.connection.execute(
+                    "INSERT INTO unit_site_reports(fight_id, report_json) VALUES (?, ?)",
+                    (fight_id, json.dumps(unit_sites, allow_nan=False)),
+                )
         return {
             "opening_purchases": len(purchases),
             "engagements": len(combat.engagements),
@@ -667,6 +674,82 @@ class ReplayRepository:
             ORDER BY e.net_id""",
             params,
         ).fetchall()
+        return [dict(row) for row in rows]
+
+    def damage_in_window(self, fight_id: int, victim: int, center_ms: int, window_ms: int) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT event_idx, amount, stream_time_ms - ? AS delta_ms
+               FROM damage_events
+               WHERE fight_id = ? AND victim_net_id = ? AND stream_time_ms BETWEEN ? AND ?
+               ORDER BY stream_time_ms, event_idx""",
+            (center_ms, fight_id, victim, center_ms - window_ms, center_ms + window_ms),
+        )
+        return [
+            {**row, "amount": row["amount"] if math.isfinite(row["amount"]) else None}
+            for row in rows
+        ]
+
+    def unit_site_reports(self, fight_id: int, *, supply: bool = False,
+                          loadouts: bool = False) -> tuple[list[dict[str, Any]], int]:
+        """Read compact point evidence for comparable matches, counting unprocessed matches."""
+        rows = self.connection.execute(
+            """SELECT a.report_json, m.fight_id
+               FROM matches ref JOIN matches m ON m.fight_id = ref.fight_id OR (
+                    ref.map_scene <> '' AND ref.client_version <> ''
+                    AND m.map_scene = ref.map_scene AND m.map_id = ref.map_id
+                    AND m.client_version = ref.client_version)
+               LEFT JOIN unit_site_reports a ON a.fight_id = m.fight_id
+               WHERE ref.fight_id = ? ORDER BY m.fight_id""", (fight_id,),
+        )
+        reports = []
+        missing = 0
+        for row in rows:
+            report = json.loads(row[0]) if row[0] else None
+            # Before analysis v5 the cache contains only a single unfiltered site per unit.
+            if (report is None or "supplies" not in report
+                    or not supply and report["diagnostics"].get("catalog_unavailable")):
+                missing += 1
+            else:
+                if loadouts:
+                    configs = self.connection.execute(
+                        "SELECT net_id, unit_type_id, option_ids_json FROM unit_lifecycles WHERE fight_id = ?",
+                        (row[1],),
+                    )
+                    report["loadouts"] = {net: (typ, tuple(json.loads(opts))) for net, typ, opts in configs}
+                reports.append(report)
+        return reports, missing
+
+    def supply_sites(self, fight_id: int) -> list[dict[str, Any]]:
+        """Comparable sites, with pre-removal stock only for the selected match."""
+        rows = self.connection.execute(
+            """SELECT e.fight_id, e.net_id, e.owner_player_id, e.born_stream_ms,
+                      e.end_stream_ms, e.removal_reason_hex,
+                      (e.end_stream_ms - m.battle_start_stream_ms) / 1000.0 AS battle_s,
+                      p.x, -p.z AS map_z, s.value AS stock_kg, s.stream_time_ms AS stock_stream_ms
+               FROM matches ref
+               JOIN matches m ON m.fight_id = ref.fight_id OR (
+                    ref.map_scene <> '' AND ref.client_version <> ''
+                    AND m.map_scene = ref.map_scene AND m.map_id = ref.map_id
+                    AND m.client_version = ref.client_version)
+               JOIN semantic_entities e ON e.fight_id = m.fight_id AND e.entity_kind = 'Supply'
+               LEFT JOIN semantic_positions p
+                 ON p.fight_id = e.fight_id AND p.net_id = e.net_id
+                AND COALESCE(p.parent_net_id, 0) = 0
+                AND p.sample_idx = (
+                    SELECT a.sample_idx FROM semantic_positions a
+                    WHERE a.fight_id = e.fight_id AND a.net_id = e.net_id
+                      AND a.stream_time_ms >= e.born_stream_ms
+                      AND (e.end_stream_ms IS NULL OR a.stream_time_ms <= e.end_stream_ms)
+                    ORDER BY a.stream_time_ms DESC, a.sample_idx DESC LIMIT 1)
+               LEFT JOIN status_samples s
+                 ON e.fight_id = ref.fight_id AND s.fight_id = e.fight_id AND s.net_id = e.net_id
+                AND s.status_kind = 'supply' AND s.sample_idx = (
+                    SELECT b.sample_idx FROM status_samples b
+                    WHERE b.fight_id = e.fight_id AND b.net_id = e.net_id
+                      AND b.status_kind = 'supply' AND b.stream_time_ms < e.end_stream_ms
+                    ORDER BY b.stream_time_ms DESC, b.sample_idx DESC LIMIT 1)
+               WHERE ref.fight_id = ?""", (fight_id,),
+        )
         return [dict(row) for row in rows]
 
     def death_timeline(self, fight_id: int) -> list[dict[str, Any]]:

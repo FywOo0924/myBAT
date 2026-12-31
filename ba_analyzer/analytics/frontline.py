@@ -220,7 +220,7 @@ def _number(value: Any, default: float = 0.0) -> float:
     return number if math.isfinite(number) and number >= 0 else default
 
 
-def _configuration(unit: dict[str, Any], option_ids: tuple[int, ...]) -> tuple[Any, Any]:
+def unit_configuration(unit: dict[str, Any], option_ids: tuple[int, ...]) -> tuple[Any, Any]:
     vision, weapons = unit.get("vision"), unit.get("weapons")
     options = []
     custom_loadout = False
@@ -257,7 +257,7 @@ def _unit_book(match: MatchRecord, tracks: _Tracks, catalog: StaticCatalog) -> d
         player_id = model.owner_player_id if model else entity.owner_player_id
         options = model.option_ids if model else entity.option_ids
         raw = catalog.units.get(unit_type, {})
-        vision, weapons = _configuration(raw, options)
+        vision, weapons = unit_configuration(raw, options)
         vision_m = _number(vision[0]) if isinstance(vision, (list, tuple)) and vision else None
         air_ranges = None
         if isinstance(weapons, list):

@@ -39,6 +39,16 @@ class SpawnRecord:
     initial_health: float | None = None
     initial_stress: float | None = None
     initial_supply: float | None = None
+    missile_descriptor: bytes | None = None
+
+
+@dataclass(frozen=True)
+class MissileLaunch:
+    stream_time_ms: int
+    missile_net_id: int
+    shooter_net_id: int
+    owner_player_id: int
+    ammo_id: int
 
 
 @dataclass(frozen=True)
@@ -159,6 +169,8 @@ class SemanticParseResult:
     shots: list[ShotRecord] = field(default_factory=list)
     damages: list[DamageRecord] = field(default_factory=list)
     skipped_messages: dict[str, int] = field(default_factory=dict)
+    score_updates: list[tuple[int, str]] = field(default_factory=list)
+    launches: list[MissileLaunch] = field(default_factory=list)
 
     def stream_summary(self) -> dict[str, object]:
         return {
@@ -182,7 +194,9 @@ class SemanticParseResult:
             "parented_samples": self.parented_samples,
             "incomplete_samples": self.incomplete_samples,
             "objective_events": len(self.objectives),
+            "score_updates": len(self.score_updates),
             "shots": len(self.shots),
+            "missile_launches": len(self.launches),
             "damage_events": len(self.damages),
             "health_samples": sum(len(entity.health) for entity in self.entities.values()),
             "stress_samples": sum(len(entity.stress) for entity in self.entities.values()),
@@ -230,7 +244,21 @@ def decode_spawn(body: bytes, stream_time_ms: int) -> SpawnRecord:
         initial_health=float_field(6) if kind == "Unit" else None,
         initial_stress=float_field(16) if kind == "Unit" else None,
         initial_supply=float_field(1) if kind == "Supply" else None,
+        missile_descriptor=descriptor if kind == "Missile" else None,
     )
+
+
+def decode_launch(spawn: SpawnRecord) -> MissileLaunch | None:
+    """Decode the WeaponShot envelope carried by Missile spawns, separate from RPCs."""
+    if spawn.missile_descriptor is None:
+        return None
+    envelope = WireFields.parse(spawn.missile_descriptor)
+    if envelope.int(1) != 101:
+        return None
+    nested = WireFields.parse(envelope.need_bytes(3))
+    shot = WireFields.parse(nested.need_bytes(1))
+    return MissileLaunch(spawn.stream_time_ms, spawn.net_id, envelope.need_int(4),
+                         spawn.owner_player_id, shot.need_int(3))
 
 
 def decode_shot(body: bytes, stream_time_ms: int) -> ShotRecord | None:
@@ -320,7 +348,10 @@ def decode_removal(body: bytes, stream_time_ms: int) -> RemovalRecord:
 
 
 def decode_objective(body: bytes, stream_time_ms: int) -> ObjectiveRecord | None:
-    message = WireFields.parse(body)
+    return _objective(WireFields.parse(body), stream_time_ms)
+
+
+def _objective(message: WireFields, stream_time_ms: int) -> ObjectiveRecord | None:
     if message.int(1) != 3:
         return None
     update = WireFields.parse(message.need_bytes(2))
@@ -399,6 +430,16 @@ def parse_semantic_records(
                     if len(result.issues) < max_issues:
                         result.issues.append(SemanticIssue(record.stream_time_ms, record.message_type, record.subtype, f"Entity {spawn.net_id} spawned more than once; last spawn replaced the timeline"))
                 result.entities[spawn.net_id] = entity
+                if spawn.entity_kind == "Missile":
+                    try:
+                        launch = decode_launch(spawn)
+                    except WireFormatError as exc:
+                        raise SemanticFormatError(f"Missile descriptor at record offset {record.offset}: {exc}") from exc
+                    if launch is None:
+                        key = "unsupported_missile_descriptor"
+                        result.skipped_messages[key] = result.skipped_messages.get(key, 0) + 1
+                    else:
+                        result.launches.append(launch)
 
             elif record.message_type == 0xD6:
                 for update in decode_transforms(record.body):
@@ -466,7 +507,16 @@ def parse_semantic_records(
                     entity.removal_reason = removal.reason
 
             elif record.message_type == 0x00 and record.subtype == 0x51:
-                objective = decode_objective(record.body, record.stream_time_ms)
+                message = WireFields.parse(record.body)
+                if message.int(1) == 0x0D:
+                    payload = message.need_bytes(2)
+                    if len(payload) != 16:
+                        raise SemanticFormatError(
+                            f"Score payload at record offset {record.offset}: expected 16 bytes, got {len(payload)}"
+                        )
+                    # Keep the raw evidence. No assumption about team ordering or score encoding.
+                    result.score_updates.append((timestamp, payload.hex()))
+                objective = _objective(message, timestamp)
                 if objective is not None:
                     result.objectives.append(objective)
         except UnsupportedSpawnKind as exc:
