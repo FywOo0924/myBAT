@@ -65,14 +65,50 @@
               <output id="zoomLabel" for="zoomOut zoomIn">1.0×</output>
               <button id="zoomIn" type="button" aria-label="放大地图">+</button>
               <button id="zoomReset" type="button">全图</button>
+              <button id="supplyToggle" type="button" aria-pressed="false" disabled>补给热图</button>
               <span class="subtle">滚轮缩放 · 拖动平移</span>
             </div>
             <button id="legendToggle" type="button" aria-expanded="true" aria-controls="mapLegend">图例</button>
           </div>
+          <div class="actions site-controls">
+            <label>历史阵地<select id="siteKind">
+              <option value="">关闭</option><option value="sight">射界反查</option><option value="atgm">反坦克导弹</option>
+              <option value="recon">静默侦察</option><option value="sam">远程防空</option>
+              <option value="artillery">火炮与远程火力</option><option value="supply">补给堆</option>
+            </select></label>
+            <label id="sightSide" hidden>我方<select id="sightTeam">
+              <option value="0">Alpha</option><option value="1">Bravo</option>
+            </select></label>
+            <label id="siteSide">阵营<select id="siteTeam" disabled><option value="">双方</option>
+              <option value="0">Alpha</option><option value="1">Bravo</option>
+            </select></label>
+            <label>阶段<select id="sitePhase" disabled>
+              <option value="">全局</option><option value="1">Phase 1</option>
+              <option value="2">Phase 2</option><option value="3">Phase 3</option>
+              <option value="0">未知</option>
+            </select></label>
+            <label>所属方控点<select id="siteControl" disabled>
+              <option value="">全部</option><option value="leading">领先</option>
+              <option value="even">持平</option><option value="trailing">落后</option>
+              <option value="unknown">未知</option>
+            </select></label>
+            <div class="actions">
+              <label>赛前 ELO ≥ <input id="siteMin" type="number" min="0" step="any" placeholder="不限" disabled></label>
+              <label>且 &lt; <input id="siteMax" type="number" min="0" step="any" placeholder="不限" disabled></label>
+            </div>
+            <label><input id="siteUnknown" type="checkbox" disabled>仅 ELO 未知</label>
+            <button type="button" id="siteClear" disabled>清空条件</button>
+          </div>
+          <p id="siteSummary" role="status" class="subtle"></p>
+          <p id="supplyLegend" class="subtle" hidden></p>
           <div class="map-viewport">
             <canvas id="mapCanvas" aria-label="回放战术地图"></canvas>
             <div id="mapTooltip" class="map-tooltip" hidden></div>
           </div>
+          <details id="siteDetails" class="provenance" hidden>
+            <summary>阵地统计与回放证据</summary>
+            <div id="siteResults"></div>
+          </details>
           <div id="mapLegend" class="legend detailed-legend"></div>
           <p id="mapStatus" class="subtle" role="status" hidden></p>
           <div class="panel-title timeline-title"><h3>战损与占点时间轴</h3><span>点击跳转 · 金色为书签</span></div>
@@ -125,8 +161,39 @@
 
       <section class="panel" id="engagementPanel">
         <div class="panel-title"><h2>局部交战账单</h2><span>按总战损排序 · 补给按时空邻近估算</span></div>
+        <div class="actions">
+          <button type="button" id="scanSectors">全场查找牵制与崩盘</button>
+          <span id="sectorStatus" class="subtle" role="status"></span>
+        </div>
+        <div id="sectorSignals" class="actions"></div>
         <div id="engagementDetail" class="evidence-detail" hidden></div>
         <div class="table-wrap scroll-table"><table><thead><tr><th>时间</th><th>目标区</th><th>事件</th><th>Alpha 参战 / 损失</th><th>Bravo 参战 / 损失</th><th>Alpha 净交换</th><th>补给 kg</th><th>易手</th></tr></thead><tbody id="engagementRows"></tbody></table></div>
+      </section>
+
+      <section class="panel" aria-labelledby="scootTitle">
+        <div class="panel-title"><h2 id="scootTitle">火炮打了就跑 · 转移纪律</h2><span id="scootScope"></span></div>
+        <div class="actions">
+          <label>轮次明细<select id="scootFilter">
+            <option value="">全部</option><option value="late">转移迟缓</option>
+            <option value="timely">及时转移</option><option value="unknown">证据不足</option>
+            <option value="counter">原地遭反炮</option><option value="killed">末轮后阵亡</option>
+          </select></label>
+        </div>
+        <div id="scootReport"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="economyTitle">
+        <div class="panel-title"><h2 id="economyTitle">阶段出兵节奏</h2><span id="economyScope"></span></div>
+        <div id="economyReport"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="supplyTitle">
+        <div class="panel-title"><h2 id="supplyTitle">补给堆爆炸复盘</h2><span>本局 · 双方全部玩家</span></div>
+        <div id="supplyAudit" role="status"></div>
+        <details class="provenance">
+          <summary>本地回放库 · 补给点位热图</summary>
+          <div id="supplyGrid"></div>
+        </details>
       </section>
 
       <section class="panel">

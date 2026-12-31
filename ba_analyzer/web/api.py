@@ -1,8 +1,10 @@
 """Local replay import and report API."""
 
 import asyncio
+from functools import lru_cache
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import tempfile
@@ -12,6 +14,15 @@ import re
 from typing import Any
 
 from ba_analyzer import __version__
+from ba_analyzer.analytics.force_density import (
+    ADVANTAGE_RATIO, DEFAULT_RADIUS_M, FORCE_DENSITY_ASSUMPTIONS, MIN_DECLINE_FRACTION,
+    MIN_HOLD_S, MIN_LOSS_FRACTION, objective_sectors, sector_density, summarize_force_density,
+)
+from ba_analyzer.analytics.hotspots import supply_hotspots
+from ba_analyzer.analytics.logistics import supply_audit, supply_outcome
+from ba_analyzer.analytics.unit_sites import unit_hotspots
+from ba_analyzer.analytics.sightlines import reverse_sightlines
+from ba_analyzer.terrain.loader import TerrainLibrary
 from ba_analyzer.analytics.review import select_moments
 from ba_analyzer.parser.downloader import DEFAULT_MAX_REPLAY_BYTES
 from ba_analyzer.pipeline import import_replay
@@ -21,6 +32,52 @@ from ba_analyzer.storage.repository import ReplayRepository
 from ba_analyzer.terrain.maps import MapLibrary
 
 STATIC_DIR = Path(__file__).with_name("static")
+ENGAGEMENT_LEAD_S = 15.0
+
+
+def _engagement_force_density(
+    repo: ReplayRepository, fight_id: int, engagement: dict[str, Any],
+    units: list[dict[str, Any]], catalog: StaticCatalog, map_info: dict | None = None,
+) -> dict[str, Any]:
+    match = repo.get_match(fight_id)
+    center_x = engagement.get("center_x")
+    center_z = engagement.get("center_z")
+    if (match is None or match["battle_start_stream_ms"] is None
+            or not all(isinstance(value, (int, float)) and math.isfinite(value)
+                       for value in (center_x, center_z))):
+        return {"status": "unavailable", "snapshots": []}
+    players = repo.list_players(fight_id)
+    start = engagement["start_s"]
+    end = engagement["end_s"]
+    earliest = -match["battle_start_stream_ms"] / 1000
+    times = (
+        ("before", max(earliest, start - ENGAGEMENT_LEAD_S)),
+        ("during", (start + end) / 2),
+        ("end", end),
+    )
+    snapshots = []
+    samples = []
+    found_positions = False
+    for phase, battle_s in times:
+        positions = repo.positions_at(fight_id, battle_s)
+        found_positions |= bool(positions)
+        samples.append((phase, battle_s, positions))
+        snapshot = summarize_force_density(
+            positions, units, players, catalog, center_x=center_x, center_z=center_z,
+            radius_m=DEFAULT_RADIUS_M, battle_s=battle_s,
+        )
+        snapshots.append({"phase": phase, "has_world_positions": bool(positions), **snapshot})
+    return {
+        "status": "estimated" if found_positions else "unavailable",
+        "radius_m": DEFAULT_RADIUS_M,
+        "area_km2": math.pi * (DEFAULT_RADIUS_M / 1000) ** 2,
+        "assumptions": FORCE_DENSITY_ASSUMPTIONS,
+        "snapshots": snapshots if found_positions else [],
+        "sectors": sector_density(map_info, samples, units, players, catalog, engagement,
+                                  repo.list_objective_events(fight_id)) if found_positions and map_info else [],
+        "rules": {"advantage": ADVANTAGE_RATIO, "hold_s": MIN_HOLD_S,
+                  "decline": MIN_DECLINE_FRACTION, "loss": MIN_LOSS_FRACTION},
+    }
 
 
 def create_app(
@@ -29,7 +86,7 @@ def create_app(
     assets_root: str | Path = "assets",
 ):
     try:
-        from fastapi import FastAPI, HTTPException, Query, Request
+        from fastapi import Depends, FastAPI, HTTPException, Query, Request
         from starlette.concurrency import run_in_threadpool
         from fastapi.responses import FileResponse
         from fastapi.staticfiles import StaticFiles
@@ -174,14 +231,48 @@ def create_app(
         with repository() as repo:
             return repo.list_engagement_results(fight_id)
 
+    def sector_map(scene):
+        try:
+            return maps.get(scene).info
+        except (OSError, KeyError, ValueError):
+            return None
+
+    @app.get("/api/matches/{fight_id}/sector-signals")
+    def match_sector_signals(fight_id: int) -> dict[str, Any]:
+        match = require_match(fight_id)
+        info = sector_map(match["map_scene"])
+        if match["battle_start_stream_ms"] is None or not objective_sectors(info):
+            return {"status": "unavailable", "signals": []}
+        signals = []
+        with repository() as repo:
+            repo.connection.execute("BEGIN")
+            units = repo.list_units(fight_id)
+            summaries = repo.list_engagement_results(fight_id)
+            for item in summaries:
+                counts = item["event_counts"]
+                if not counts.get("death") and (not counts.get("damage") or item["duration_s"] < MIN_HOLD_S):
+                    continue
+                detail = repo.get_engagement_result(fight_id, item["engagement_id"])
+                result = _engagement_force_density(repo, fight_id, detail, units, catalog, info)
+                for sector in result.get("sectors", []):
+                    assessment = sector["assessment"]
+                    if assessment["status"] in ("holding", "collapse"):
+                        signals.append({"engagement_id": item["engagement_id"], "start_s": item["start_s"],
+                                        "uid": sector["uid"], "name": sector["name"], **assessment})
+        signals.sort(key=lambda row: (row["status"] != "collapse", row["start_s"], row["uid"]))
+        return {"status": "ready", "engagement_count": len(summaries), "signals": signals}
+
     @app.get("/api/matches/{fight_id}/engagements/{engagement_id}")
     def engagement_detail(fight_id: int, engagement_id: str) -> dict[str, Any]:
         with repository() as repo:
+            repo.connection.execute("BEGIN")
             result = repo.get_engagement_result(fight_id, engagement_id)
             if result is None:
                 raise HTTPException(404, "Engagement is not available")
-            names = {item["net_id"]: catalog.unit_name(item["unit_type_id"])
-                     for item in repo.list_units(fight_id)}
+            units = repo.list_units(fight_id)
+            map_info = sector_map(repo.get_match(fight_id)["map_scene"])
+            result["force_density"] = _engagement_force_density(repo, fight_id, result, units, catalog, map_info)
+            names = {item["net_id"]: catalog.unit_name(item["unit_type_id"]) for item in units}
         for event in result["events"]:
             event["unit_name"] = names.get(event["unit_net_id"])
             event["target_name"] = names.get(event["target_net_id"])
@@ -242,6 +333,75 @@ def create_app(
                 "warnings": mobility.get("warnings", []),
             },
         }
+
+    def site_filters(
+        phase: int | None = Query(None, ge=0, le=3),
+        control: str | None = Query(None, pattern="^(leading|even|trailing|unknown)$"),
+        elo_min: float | None = None, elo_max: float | None = None, elo_unknown: bool = False,
+    ) -> dict[str, Any]:
+        if any(v is not None and (not math.isfinite(v) or v < 0) for v in (elo_min, elo_max)):
+            raise HTTPException(422, "ELO bounds must be finite and non-negative")
+        if elo_min is not None and elo_max is not None and elo_min >= elo_max:
+            raise HTTPException(422, "ELO upper bound must exceed lower bound")
+        if elo_unknown and (elo_min is not None or elo_max is not None):
+            raise HTTPException(422, "Unknown ELO cannot be combined with ELO bounds")
+        return dict(phase=phase, control=control, elo_min=elo_min, elo_max=elo_max, elo_unknown=elo_unknown)
+
+    @app.get("/api/matches/{fight_id}/hotspots")
+    def match_hotspots(
+        fight_id: int, kind: str = Query(..., pattern="^(atgm|recon|sam|artillery|supply)$"),
+        team: int | None = Query(None, ge=0, le=1),
+        filters: dict = Depends(site_filters),
+    ) -> dict[str, Any]:
+        require_match(fight_id)
+        with repository() as repo:
+            reports, missing = repo.unit_site_reports(fight_id, supply=kind == "supply")
+        return {**unit_hotspots(reports, kind, team, **filters), "missing_matches": missing}
+
+    @lru_cache(maxsize=1)
+    def sight_terrain(scene: str):
+        return TerrainLibrary(assets_root / "maps" / "terrain").get(scene)
+
+    @app.get("/api/matches/{fight_id}/sightlines")
+    def match_sightlines(
+        fight_id: int, x: float, z: float, team: int = Query(..., ge=0, le=1),
+        filters: dict = Depends(site_filters),
+    ) -> dict[str, Any]:
+        match = require_match(fight_id)
+        scene = str(match["map_scene"])
+        if not all(math.isfinite(v) for v in (x, z)):
+            raise HTTPException(422, "Map coordinates must be finite")
+        try:
+            bounds = maps.get(scene).info.get("bounds")
+        except (OSError, ValueError, KeyError):
+            bounds = None
+        if bounds and not (bounds["xmin"] <= x <= bounds["xmax"] and bounds["zmin"] <= z <= bounds["zmax"]):
+            raise HTTPException(422, "Point outside replay map")
+        try:
+            terrain = sight_terrain(scene)
+        except (ImportError, OSError, KeyError, ValueError):
+            terrain = None
+        with repository() as repo:
+            reports, missing = repo.unit_site_reports(fight_id, loadouts=True)
+        result = reverse_sightlines(reports, catalog, terrain, (x, z), team, **filters)
+        return {**result, "missing_matches": missing}
+
+    @app.get("/api/matches/{fight_id}/supplies")
+    def match_supplies(fight_id: int) -> dict[str, Any]:
+        require_match(fight_id)
+        with repository() as repo:
+            sites = repo.supply_sites(fight_id)
+            current = [site for site in sites if site["fight_id"] == fight_id]
+            audit = supply_audit(current, repo.death_timeline(fight_id), repo.list_players(fight_id))
+            for event in audit["events"]:
+                for death in event["nearby_deaths"]:
+                    death["hp_drops"] = repo.damage_in_window(
+                        fight_id, death["victim_net_id"], event["end_stream_ms"], round(audit["window_s"] * 1000),
+                    )
+        hotspots = supply_hotspots(
+            {**site, "exploded": supply_outcome(site) == "exploded"} for site in sites
+        )
+        return {"audit": audit, "hotspots": hotspots}
 
     @app.get("/api/matches/{fight_id}/roi")
     def match_roi(fight_id: int, player_id: int | None = None) -> list[dict[str, Any]]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,6 +66,9 @@ class PlayerRecord:
     supply_used: float
     total_spawned_unit_score: int
     total_refunded_unit_score: int
+    supply_from_allies: float | None = None
+    supply_by_allies: float | None = None
+    supply_reported: bool = True
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,7 @@ class UnitRecord:
     self_destruction: bool
     building_destroyed_count: int
     combat_totals_known: bool = True
+    supply_reported: bool = True
 
     @property
     def remove_reason(self) -> str:
@@ -160,6 +165,16 @@ def _optional_float(value: Any) -> float | None:
         return None
 
 
+def _supply_value(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = _optional_float(value)
+    except OverflowError:
+        return None
+    return amount if amount is not None and math.isfinite(amount) and amount >= 0 else None
+
+
 def _unit_data_by_net_id(fight_data: dict[str, Any]) -> dict[int, dict[str, Any]]:
     result: dict[int, dict[str, Any]] = {}
     for owner_key, player_data in fight_data.items():
@@ -227,6 +242,7 @@ def parse_match(bundle: ReplayBundle) -> MatchRecord:
         if team is None:
             raise ReplayFormatError(f"Cannot determine team for player {player_id}")
         slot = lobby.get("slotIdx")
+        supply = _supply_value(stats.get("SupplyPointsConsumed"))
         players.append(
             PlayerRecord(
                 player_id=player_id,
@@ -248,7 +264,10 @@ def parse_match(bundle: ReplayBundle) -> MatchRecord:
                 losses_score=_as_int(stats.get("LossesScore")),
                 damage_dealt=_as_float(stats.get("DamageDealt")),
                 damage_received=_as_float(stats.get("DamageReceived")),
-                supply_used=_as_float(stats.get("SupplyPointsConsumed")),
+                supply_used=supply or 0.0,
+                supply_reported=supply is not None,
+                supply_from_allies=_supply_value(stats.get("SupplyPointsConsumedFromAllies")),
+                supply_by_allies=_supply_value(stats.get("SupplyPointsConsumedByAllies")),
                 total_spawned_unit_score=_as_int(stats.get("TotalSpawnedUnitScore")),
                 total_refunded_unit_score=_as_int(stats.get("TotalRefundedUnitScore")),
             )
@@ -274,6 +293,7 @@ def parse_match(bundle: ReplayBundle) -> MatchRecord:
             raw_options = stats.get("OptionIds") or []
         if not isinstance(raw_options, (list, tuple)):
             raise ReplayFormatError(f"Unit {net_id} options must be an array or null")
+        consumed = _supply_value(stats.get("TotalSupplyPointsConsumed"))
         unit_records.append(
             UnitRecord(
                 net_id=net_id,
@@ -289,7 +309,8 @@ def parse_match(bundle: ReplayBundle) -> MatchRecord:
                 damage_dealt=_as_float(stats.get("TotalDamageDealt")),
                 friendly_damage_dealt=_as_float(stats.get("TotalDamageFriendlyFireDealt")),
                 damage_received=_as_float(stats.get("TotalDamageReceived")),
-                supply_consumed=_as_float(stats.get("TotalSupplyPointsConsumed")),
+                supply_consumed=consumed or 0.0,
+                supply_reported=consumed is not None,
                 killed_count=_as_int(stats.get("KilledCount")),
                 self_destruction=bool(stats.get("SelfDestruction", False)),
                 building_destroyed_count=_as_int(stats.get("BuildingDestroyedCount")),

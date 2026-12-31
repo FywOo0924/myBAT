@@ -184,7 +184,7 @@ def build_combat_events(match: MatchRecord, semantic: SemanticParseResult, clock
     return events
 
 
-def _objective_centers(map_info: dict[str, Any] | None) -> list[tuple[int, str, float, float]]:
+def objective_centers(map_info: dict[str, Any] | None) -> list[tuple[int, str, float, float]]:
     centers = []
     for zone in (map_info or {}).get("objectives", []):
         outline = zone.get("outline", [])
@@ -235,7 +235,7 @@ def analyze_combat(
     events = build_combat_events(match, semantic, clock)
     diagnostics = detect_engagements(events, config)
     positions = PositionBook(semantic)
-    centers = _objective_centers(map_info)
+    centers = objective_centers(map_info)
     objectives = semantic.objectives
     enriched: list[MatchEngagement] = []
 

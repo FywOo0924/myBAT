@@ -4,7 +4,9 @@ const $ = id => document.getElementById(id);
 const state = {
   matches: [], detail: null, units: [], positions: [], review: null, player: null,
   timeline: {deaths: [], objectives: []}, opening: {summaries: [], purchases: []},
-  engagements: [], roi: [], engagement: null, mapImage: null, mapBounds: null,
+  supplies: null, showSupplies: false, siteGrid: null, siteRequest: 0,
+  sight: null, sightPoint: null, sightIndex: 0, gunIndex: 0,
+  sectorSignals: [], engagements: [], roi: [], engagement: null, mapImage: null, mapBounds: null,
   mapView: {zoom: 1, centerX: null, centerZ: null}, mapGesture: null,
   playerColors: new Map(), playbackRate: 8, playbackLast: null,
   t: 0, focus: null, timer: null, positionTimer: null, positionAbort: null,
@@ -173,7 +175,13 @@ async function loadMatch(id) {
     $("engagementDetail").hidden = true;
     $("reviewWorkspace").hidden = false;
     loadNotes();
+    resetSites();
+    state.sectorSignals = [];
+    $("scanSectors").disabled = false;
+    $("sectorStatus").textContent = "";
+    $("sectorSignals").innerHTML = "";
     loadMap();
+    loadSupplies(detail);
     renderEngagements();
     renderBookmarks();
     const review = changePlayer(player?.player_id ?? null, false);
@@ -203,6 +211,9 @@ async function changePlayer(player, remember = true) {
   renderSurvival();
   renderLosses();
   renderOpening();
+  renderEconomy();
+  $("scootFilter").value = "";
+  renderScoot();
   renderROI();
   renderBookmarks();
   drawAll();
@@ -518,6 +529,495 @@ const roiWarnings = {
   refund_amount_unavailable: "单位退场返还点数不明",
 };
 
+function economyView() {
+  const data = state.detail?.analysis?.diagnostics?.economy;
+  return state.player == null ? data?.all : data?.players?.[state.player];
+}
+
+function renderScoot() {
+  const data = state.detail?.analysis?.diagnostics?.scoot;
+  const panel = $("scootReport");
+  $("scootScope").textContent = state.player == null ? "双方全部玩家" : playerName(state.player);
+  if (data?.status !== "ready") {
+    panel.innerHTML = empty("缺少转移分析。请补齐原回放和静态字典后重算。");
+    return;
+  }
+  const s = state.player == null ? data.all : data.players[state.player];
+  if (!s?.salvos) {
+    panel.innerHTML = empty("当前视角没有符合条件的间射或导弹发射记录。");
+    return;
+  }
+  const c = data.config;
+  const score = hasNumber(s.score) ? `${fmt(s.score)} / 100` : "样本不足";
+  const stat = facts([
+    ["转移纪律分", score], ["参评轮次 / 全部轮次", `${s.timely+s.late} / ${s.salvos}`],
+    ["及时 / 迟缓 / 未知", `${s.timely} / ${s.late} / ${s.unknown}`],
+    ["已转移轮次的中位用时", `${seconds(s.median_exit_s)}（${s.moved} 轮）`],
+    ["开火后阵亡中敌方炮兵击毁", `${s.enemy_artillery_kills} / ${s.killed} · ${pct(s.enemy_artillery_share)}`],
+    ["迟缓轮次中原地遭反炮击毁", `${s.stationary_counter} / ${s.late} · ${pct(s.stationary_counter_rate)}`],
+  ]);
+  const grades = {timely: "及时转移", late: "转移迟缓", unknown: "证据不足"};
+  const endings = {next_salvo: "下一轮开火", end: "终局", killed: "阵亡", refund: "退场", removed: "移除"};
+  const filter = $("scootFilter").value;
+  const rows = data.salvos.map((row, i) => {
+    if (state.player != null && row.owner_player_id !== state.player) return "";
+    if (filter === "counter" ? !row.stationary_counter : filter === "killed"
+      ? row.outcome !== "killed" : filter && row.grade !== filter) return "";
+    const exit = hasNumber(row.exit_s) ? button("scoot-exit", i, `${seconds(row.exit_s)} 后离开`, "link")
+      : row.held_s > 0 ? `至少 ${seconds(row.held_s)}` : "时长未知";
+    const loss = hasNumber(row.death_s) ? `${button("scoot-death", i, `阵亡 ${fmtTime(row.death_s)}`, "link")}
+      <br><small>击毁者 ${escapeHtml(row.killer_name ?? "未知")} ${hasNumber(row.killer_net_id) ? "#"+row.killer_net_id : ""}</small>`
+      : `${endings[row.outcome]} ${fmtTime(row.until_s, 1)}`;
+    return `<tr class="${row.stationary_counter ? "counter-loss" : ""}">
+      <td>${escapeHtml(row.unit_name)} #${row.net_id}<br><small>${escapeHtml(playerName(row.owner_player_id))} · 第 ${row.salvo} 轮</small></td>
+      <td>${button("scoot-last", i, fmtTime(row.last_s, 1), "link")} · ${row.rounds} 发
+        <details><summary>发射证据</summary><small>首发 ${fmtTime(row.start_s, 1)} · ${escapeHtml(row.ammo.join("、"))} · 位置提前 ${fmt(row.position_age_ms)} ms<br>${escapeHtml(row.event_ids.join("、"))}</small></details></td>
+      <td>${exit}<br><small>${grades[row.grade]}${row.track_interrupted ? " · 轨迹缺失或中断" : ""}</small></td>
+      <td>${row.stationary_counter ? "<strong>原地遭反炮 · 待复核</strong><br>" : row.enemy_artillery_kill ? "敌方炮兵击毁<br>" : ""}${loss}</td></tr>`;
+  }).join("");
+  const skipped = data.diagnostics;
+  panel.innerHTML = stat + `<p class="subtle">规则推断 · ${s.units} 个单位共 ${s.rounds} 发。同一单位相邻发射间隔不超过 ${c.salvo_gap_ms/1000} 秒算一轮。末发后 ${c.deadline_ms/1000} 秒内离开原位 ${c.exit_m} 米计为及时。分数为及时轮次占可判定轮次的百分比。点击末发、离开或阵亡时间定位。</p>
+    <details class="provenance"><summary>评分依据与数据缺口</summary>
+      <p class="subtle">仅跟踪到下轮开火、单位离场或终局。离开时间取首次记录到越界的时刻。未记录离开时显示最后一次仍在圈内的时长。采样间隔跨过时限且无法判断时不评分。敌方炮兵击毁以战报击杀者的职责和阵营为准，阵亡只归入末轮。原地遭反炮还要求已判迟缓、未见离开、轨迹未中断且阵亡前 ${c.death_position_max_age_ms/1000} 秒内有圈内记录。无法确认对方开火动机和未转移是否导致阵亡。</p>
+      <p class="subtle">全局 · 弹种不明 ${skipped.unknown_ammo ?? 0} · 来源冲突 ${(skipped.unverified_launch ?? 0)+(skipped.unmatched_shots ?? 0)} · 重复发射 ${skipped.duplicate_launch ?? 0} · 生命周期外 ${skipped.outside_life ?? 0} · 缺轨迹或中断 ${skipped.track_unresolved ?? 0} 轮</p></details>
+    <div class="table-wrap scroll-table"><table><thead><tr><th>单位与轮次</th><th>末发与发数</th><th>原位滞留</th><th>本轮后续</th></tr></thead><tbody>${rows || emptyRow(4, "没有符合筛选条件的轮次。")}</tbody></table></div>`;
+}
+
+function navigateScoot(action, id) {
+  const row = state.detail?.analysis?.diagnostics?.scoot?.salvos[id];
+  if (!row) return;
+  const moved = action === "scoot-exit", death = action === "scoot-death";
+  const t = moved ? row.last_s + row.exit_s : death ? row.death_s : row.last_s;
+  const origin = row.origin && point(...row.origin);
+  const dest = row.exit_point && point(...row.exit_point);
+  const casualty = death && state.deathById?.get(row.net_id);
+  const location = death ? (casualty && point(casualty.map_x, casualty.map_z)) : moved ? dest : origin;
+  const radius = state.detail.analysis.diagnostics.scoot.config.exit_m;
+  state.positions = [];
+  focusAt({t, point: location || null, radius_m: !death && !moved ? radius : null,
+    path: moved && origin && dest ? [origin, dest] : [], snapshotOnly: true, members: [row.net_id],
+    label: `${row.unit_name} #${row.net_id} · 第 ${row.salvo} 轮 · ${death ? "阵亡" : moved ? "离开原位" : "末发"}${location ? "" : " · 缺少位置"}`});
+}
+
+function renderEconomy() {
+  const view = economyView();
+  $("economyScope").textContent = state.player == null ? "双方全部玩家" : playerName(state.player);
+  if (!view) {
+    $("economyReport").innerHTML = empty("缺少经济分析。请用原回放重新导入，或运行 prepare 更新旧战报。");
+    return;
+  }
+  const {tempo, supply} = view;
+  const markers = state.detail.analysis.diagnostics.economy.score_updates;
+  const evidence = markers.map(marker => `<li>${fmtTime(marker.battle_s, 3)} · 流时间 ${marker.stream_ms} ms ·
+    <code>${escapeHtml(marker.payload_hex)}</code></li>`).join("");
+  const peak = Math.max(1, ...tempo.points_by_bin);
+  const chart = tempo.points_by_bin.map((cost, i) => {
+    const label = fmtTime(i * tempo.bin_s);
+    const title = `${label} 起 · ${fmt(cost)} 点`;
+    return `<button type="button" data-action="tempo-bin" data-id="${i}" title="${title}" aria-label="${title}">
+      <span>${cost || "·"}</span><i style="height:${72 * cost / peak}px"></i><small>${label}</small></button>`;
+  }).join("");
+  const periods = tempo.periods.map((period, i) => {
+    const label = period.has_marker ? `阶段 ${i + 1}` : tempo.periods.length > 1 ? "尾段" : "全局";
+    const start = period.end_s - period.window_s;
+    const entries = period.window_units.map((unit, j) =>
+      `<li>${button("tempo-unit", `${i}-${j}`, fmtTime(unit.spawn_s, 1), "link")}
+      ${escapeHtml(unitName(unit.net_id))} #${unit.net_id} · ${fmt(unit.points)} 点 ·
+      首次开火或扣血 ${fmtTime(unit.contact_s, 1)}</li>`).join("");
+    return `<tr><td>${label} · ${timeRange(period.start_s, period.end_s)}<br>
+      <small>${period.has_marker ? "疑似结算" : "未确认结算"}</small></td><td>${fmt(period.points)}</td>
+      <td>${fmt(period.previous_points)}</td>
+      <td>${button("tempo-window", i, `${fmt(period.window_points)} 点 · ${fmtTime(start, 1)} 起`, "link")}
+      ${entries ? `<details><summary>查看 ${period.window_units.length} 个单位</summary><ul class="evidence-points">${entries}</ul></details>` : ""}</td>
+      <td>${fmt(period.active_points)} 点</td></tr>`;
+  }).join("");
+  const groups = {artillery: "火炮与远程火力", air_defense: "防空", other: "其他职责", unknown: "职责未知"};
+  const consumers = supply.consumers.map(row =>
+    `<tr><td>${escapeHtml(unitName(row.net_id))} #${row.net_id}<br><small>${escapeHtml(playerName(state.unitById.get(row.net_id)?.owner_player_id))}</small></td>
+    <td>${groups[row.group]}</td><td>${fmt(row.kg)}</td><td>${fmt(row.hp_gained)}</td><td>${fmt(row.shots)}</td></tr>`).join("");
+  $("economyReport").innerHTML = `
+    <p class="subtle">回放统计 · 按实际生成时间统计每 ${fmt(tempo.bin_s)} 秒的出兵点数，含后续退场单位，末栏截至终局。点击柱形回看。</p>
+    <div class="tempo-chart">${chart}</div>
+    <p class="subtle">规则推断 · 以比分更新消息作为候选结算时刻。末窗取每段最后 120 秒，短段取整段。前窗为紧邻末窗的等长区间，时间不足时留空。末窗开火或扣血仅计本段结束前有记录的新增单位成本，未观察到交战的单位仍可能承担掩护或运输。</p>
+    ${tempo.excluded_units ? `<p class="notice">缺少可用生成时间或超出战斗范围 · ${tempo.excluded_units} 个单位、${fmt(tempo.excluded_points)} 点未计入。</p>` : ""}
+    <div class="table-wrap"><table><thead><tr><th>开战时间</th><th>本段投入</th><th>前窗投入</th><th>末窗投入</th><th>末窗单位已开火或扣血</th></tr></thead><tbody>${periods}</tbody></table></div>
+    <details class="provenance"><summary>核对候选结算消息 · ${markers.length} 条</summary>
+      <p class="subtle">依据 00/51 消息中类型为 0x0D 的 16 字节记录，按开战零点换算时间。有效时刻超过三个时只显示全局统计。缺少记录时不补齐阶段。</p>
+      <ul class="evidence-points">${evidence}</ul>
+    </details>
+    <h3 class="flow-heading">补给去向与队友互助</h3>
+    ${facts([["战报总消耗", `${fmt(supply.reported_kg)} kg`], ["来自队友", `${fmt(supply.from_allies_kg)} kg`],
+      ["队友供给占比", pct(supply.ally_share)], ["供队友消耗", `${fmt(supply.by_allies_kg)} kg`]])}
+    <div class="bars">${Object.entries(groups).map(([key, label]) => {
+      const kg = supply.groups_kg[key];
+      const share = supply.known_kg > 0 ? kg / supply.known_kg : null;
+      return `<div class="bar-row flow-row"><span>${label}</span><div class="bar-track"><span class="bar-fill" style="width:${(share || 0) * 100}%"></span></div><span>${fmt(kg)} kg · ${pct(share)}</span></div>`;
+    }).join("")}</div>
+    <p class="subtle">战报按消耗单位统计，职责来自静态字典。占比以单位已知消耗 ${fmt(supply.known_kg)} kg 为分母。队友供给已包含在总消耗中。HP 回升和开火记录仅供复核，无法据此拆分维修与补弹重量。</p>
+    ${supply.missing_units || supply.difference_kg !== 0 ? `<p class="notice">消耗缺失 ${supply.missing_units} 个单位 · 战报总量减已知单位合计 ${signed(supply.difference_kg)} kg</p>` : ""}
+    <details><summary>按消耗量查看单位证据 · ${supply.consumers.length} 个</summary>
+      <div class="table-wrap scroll-table"><table><thead><tr><th>消耗单位</th><th>职责分组</th><th>消耗 kg</th><th>累计 HP 回升</th><th>开火记录</th></tr></thead>
+        <tbody>${consumers || emptyRow(5, "未记录正消耗。")}</tbody></table></div>
+    </details>`;
+}
+
+function navigateTempo(action, id) {
+  const tempo = economyView()?.tempo;
+  if (!tempo) return;
+  const [i, j] = id.split("-").map(Number);
+  if (action === "tempo-bin") {
+    focusAt({t: i * tempo.bin_s, label: `出兵投入 · ${fmt(tempo.points_by_bin[i])} 点`, snapshotOnly: true});
+    return;
+  }
+  const period = tempo.periods[i];
+  if (action === "tempo-window") {
+    focusAt({t: period.end_s - period.window_s, label: "本段出兵末窗", snapshotOnly: true});
+  } else if (action === "tempo-unit") {
+    const unit = period.window_units[j];
+    focusAt({t: unit.spawn_s, label: `${unitName(unit.net_id)} · 生成`, members: [unit.net_id], spawnUnit: unit.net_id, snapshotOnly: true});
+  }
+}
+
+const siteNames = {atgm: "反坦克导弹", recon: "静默侦察", sam: "远程防空", artillery: "火炮与远程火力", supply: "补给堆"};
+const controlNames = {leading: "领先", even: "持平", trailing: "落后", unknown: "未知"};
+const siteFields = {siteTeam: "team", sitePhase: "phase", siteControl: "control", siteMin: "elo_min", siteMax: "elo_max"};
+
+function clearSiteFilters() {
+  for (const id of Object.keys(siteFields)) $(id).value = "";
+  $("siteUnknown").checked = false;
+}
+
+function resetSites(kind = "") {
+  state.siteRequest++;
+  state.siteGrid = null;
+  state.sight = null;
+  state.sightIndex = state.gunIndex = 0;
+  const sight = kind === "sight";
+  if (!sight) state.sightPoint = null;
+  $("mapCanvas").classList?.toggle("sight-mode", sight);
+  $("sightSide").hidden = !sight;
+  $("siteSide").hidden = sight;
+  $("siteKind").value = kind;
+  if (!kind) clearSiteFilters();
+  for (const id of [...Object.keys(siteFields), "siteUnknown", "siteClear"]) $(id).disabled = !kind;
+  if (sight) $("siteTeam").disabled = true;
+  $("siteMin").disabled = $("siteMax").disabled = !kind || $("siteUnknown").checked;
+  $("siteSummary").textContent = "";
+  $("siteResults").innerHTML = "";
+  $("siteDetails").hidden = true;
+  $("siteDetails").open = false;
+  if (state.focus?.siteCell) {
+    state.focus = null;
+    $("mapFocusLabel").textContent = "";
+  }
+}
+
+async function loadSites() {
+  const kind = $("siteKind").value;
+  resetSites(kind);
+  if (kind) showSupplyGrid(false);
+  drawMap();
+  if (!kind) return;
+  const query = new URLSearchParams({kind});
+  for (const [id, key] of Object.entries(siteFields)) {
+    const field = $(id);
+    if (field.disabled) continue;
+    if (field.validity && !field.validity.valid) {
+      $("siteSummary").textContent = "请输入非负的 ELO 分数。";
+      return;
+    }
+    if (field.value !== "") query.set(key, field.value);
+  }
+  if ($("siteUnknown").checked) query.set("elo_unknown", "true");
+  if (query.has("elo_min") && query.has("elo_max") && +query.get("elo_min") >= +query.get("elo_max")) {
+    $("siteSummary").textContent = "ELO 上限必须大于下限，上限分数不计入。";
+    return;
+  }
+  if (kind === "sight") {
+    if (!state.sightPoint) {
+      $("siteSummary").textContent = "请选择我方阵营，点击地图上的受击位置。阶段、控点和 ELO 只筛选对方历史阵地。";
+      return;
+    }
+    query.delete("kind");
+    query.set("team", $("sightTeam").value);
+    query.set("x", state.sightPoint.x);
+    query.set("z", state.sightPoint.z);
+  }
+  $("siteSummary").textContent = "正在统计本地历史点位…";
+  const request = state.siteRequest;
+  try {
+    if (kind === "sight") {
+      const data = await api(`/api/matches/${fightId()}/sightlines?${query}`);
+      if (state.siteRequest !== request) return;
+      state.sight = data;
+      renderSightlines();
+      drawMap();
+      return;
+    }
+    const grid = await api(`/api/matches/${fightId()}/hotspots?${query}`);
+    if (state.siteRequest !== request) return;
+    state.siteGrid = grid;
+    if (!state.detail.map?.bounds) state.mapBounds = null;
+    const scope = `${grid.match_count} 局可用 · ${grid.matched_match_count} 局命中`;
+    const limit = grid.matched_match_count === 1 ? " · 仅 1 局，暂不能判断跨局频率" : "";
+    const missing = grid.missing_matches ? ` · ${grid.missing_matches} 局缺新版分析或字典，请补齐资源并重算` : "";
+    const noun = kind === "supply" ? "个补给堆" : "个单位";
+    $("siteSummary").textContent = `本地同图同版本 · ${scope} · ${grid.site_count} ${noun}${limit}${missing}。${grid.cell_m} 米网格内样本越多，紫色越亮。`;
+    $("siteDetails").hidden = false;
+    $("siteDetails").open = true;
+    renderSites(grid);
+    drawMap();
+  } catch (error) {
+    if (state.siteRequest === request) $("siteSummary").textContent = `点位加载失败 · ${error.message}`;
+  }
+}
+
+function renderSites(grid) {
+  const supply = grid.kind === "supply";
+  const method = supply ? "每堆取首次有效世界坐标及记录时间。爆炸数按移除码 0x14 统计。"
+    : grid.kind === "recon"
+    ? "侦察步兵或狙击手全局无开火、导弹发射、战报伤害和击杀记录。按驻留起点筛选，再取距起点 30 米内持续至少 60 秒的最长轨迹，无法确认实际点亮。"
+    : "按发射时刻、弹种与单位职责筛选。每个单位取记录最多的一格，并列时取最早一格。位置取发射时或此前最后记录的世界坐标，可能长时间未更新。";
+  const skipped = grid.diagnostics;
+  const coverage = [
+    ["补给堆缺坐标", skipped.unlocated_supply],
+    ["导弹来源未核实", skipped.unverified_source], ["重复导弹", skipped.duplicate_launch],
+    ["无法定位或不在生命周期内", skipped.unlocated_or_outside_life],
+    ["缺少弹种", skipped.missing_ammo], ["缺少职责", skipped.missing_role],
+    ["单位未匹配", skipped.unmatched_unit], ["未达到驻留条件", skipped.no_observed_hold],
+  ].filter(([, count]) => count).map(([name, count]) => `${name} ${fmt(count)}`).join(" · ");
+  const rows = grid.cells.map((cell, i) => {
+    const evidence = cell.evidence.map((site, j) => {
+      const phase = site.phase ? `Phase ${site.phase}` : "阶段未知";
+      const score = site.objectives ? `Alpha ${site.objectives[0]} ∶ ${site.objectives[1]} Bravo` : "数量未知";
+      const rating = hasNumber(site.elo_before) ? site.elo_before : "未知";
+      const basis = supply ? ({exploded: "爆炸", open: "未见移除", other: "其他移除", unknown: "移除原因未知"})[site.outcome]
+        : site.source === "track" ? `驻留 ${seconds(site.hold_s)}`
+        : `${site.source === "missile" ? "导弹实体" : "开火事件"} #${site.event_id} · ${escapeHtml(site.ammo_name)} · 位置提前 ${fmt(site.position_age_ms)} ms · 本格 ${site.event_count}/${site.total_events} 条`;
+      return `<li>${button("site-evidence", `${i}-${j}`, `#${site.fight_id} · ${fmtTime(site.battle_s, 1)}`, "link")}
+        ${teamName(site.team_id)} · ${escapeHtml(site.unit_name)} #${site.net_id} · ELO ${rating}<br>
+        ${phase} · 控点${controlNames[site.control]}（${score}）<br>${basis}</li>`;
+    }).join("");
+    const results = supply ? `<td>${cell.explosion_count}</td>`
+      : `<td>${pct(cell.survival_rate)}<br><small>${cell.survived} 存活 · ${cell.killed} 阵亡 · ${cell.refunded} 退场</small></td>
+        <td>${fmt(cell.kill_value)} 点</td>`;
+    return `<tr><td>${button("site-cell", i, `(${cell.center_x}, ${cell.center_z})`, "link")}
+      <details><summary>查看回放证据</summary><ul class="evidence-points">${evidence}</ul></details></td>
+      <td>${cell.match_count} / ${cell.site_count}</td>${results}</tr>`;
+  }).join("");
+  const headers = supply ? "<th>局数 / 堆数</th><th>爆炸堆数</th>" : "<th>局数 / 单位</th><th>终局存活率</th><th>整局击毁价值</th>";
+  const outcome = supply ? "" : "存活率按终局统计，击毁价值取整局战报，无法归因到此位置。";
+  $("siteResults").innerHTML = `<p class="subtle">规则推断 · ${method} ${outcome} 阶段来自候选结算时间，控点按记录当时所属方与对方的已占据点数比较。ELO 取所属玩家赛前分，机器人归入未知。点击证据时间打开回放。</p>
+    ${coverage ? `<p class="subtle">可用对局的全部阵营及图层 · ${coverage}</p>` : ""}
+    ${rows ? `<div class="table-wrap scroll-table"><table><thead><tr><th>网格中心与证据</th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>` : empty("当前范围没有符合条件的点位。")}`;
+}
+
+function renderSightlines() {
+  const data = state.sight;
+  const issues = data.diagnostics;
+  const blocked = (issues.terrain_blocked ?? 0) + (issues.structure_blocked ?? 0);
+  const missing = data.missing_matches ? ` · ${data.missing_matches} 局缺新版分析或字典` : "";
+  const status = {ready: "静态地形", partial: "部分地形缺失", unavailable: "无地形，仅核对距离"};
+  $("siteSummary").textContent = `射界反查 · ${teamName(data.team)} 视角 · ${data.match_count} 局可用${missing} · ${status[data.terrain]} · ${data.candidate_count} 个候选，显示 ${data.candidates.length} 个。点击地图可换点。黄色十字为所选位置，红色为对方候选，青色为己方历史炮位。虚线表示视线未知。`;
+  const rows = data.candidates.map((row, i) => {
+    const label = `${i + 1} · ${siteNames[row.kind]} · ${row.unit_name}`;
+    const source = row.kind === "recon" ? `驻留 ${seconds(row.hold_s)}`
+      : `${escapeHtml(row.ammo_name)} · 坐标提前 ${fmt(row.position_age_ms)} ms`;
+    const building = row.structure_height_m > 0 ? " · 与建筑栅格重叠" : "";
+    return `<tr class="${i === state.sightIndex ? "sight-selected" : ""}">
+      <td>${button("sight-pick", i, label, "link")}<br><small>${source}${building}</small></td>
+      <td>${row.match_count} 局 / ${row.unit_count} 个</td>
+      <td>${fmt(row.distance_m)} 米 · ${row.los.status === "clear" ? "模型通视" : "视线未知"}<br>
+      <small>${row.kind === "recon" ? "视距" : "射程"} ${fmt(row.min_m)}–${fmt(row.max_m)} 米 · 穿林 ${fmt(row.los.forest_m)} 米</small></td>
+      <td>${button("sight-replay", i, `#${row.fight_id} · ${fmtTime(row.battle_s, 1)}`, "link")}</td></tr>`;
+  }).join("");
+  const active = data.candidates[state.sightIndex];
+  const guns = active?.guns.map((gun, i) => `<tr class="${i === state.gunIndex ? "sight-selected" : ""}">
+    <td>${button("sight-gun", i, `${i + 1} · ${gun.unit_name}`, "link")}<br><small>${escapeHtml(gun.ammo_name)} · ${fmt(gun.speed_m_s)} 米/秒</small></td>
+    <td>${gun.match_count} 局 / ${gun.unit_count} 个</td>
+    <td>${fmt(gun.distance_m)} 米<br><small>射程 ${fmt(gun.min_m)}–${fmt(gun.max_m)} 米</small></td>
+    <td>${seconds(gun.flight_s)}</td>
+    <td>${button("sight-gun-replay", i, `#${gun.fight_id} · ${fmtTime(gun.battle_s, 1)}`, "link")}</td></tr>`).join("");
+  $("siteDetails").hidden = false;
+  $("siteDetails").open = true;
+  $("siteResults").innerHTML = `<p class="subtle">规则推断 · 对方按阶段、控点和 ELO 筛选，己方取同图同版本全部历史炮位。按 ${data.cell_m} 米网格统计，优先显示模型通视、出现局数和单位数较多的格子。每格取离目标最近的合格记录。选点高度 ${data.target_height_m} 米，烟幕、建筑破坏和驻楼高度未建模。历史记录无法确认本次射手或实际点亮。</p>
+    <p class="subtle">按单位、位置和弹种去重 · 地形或建筑遮挡 ${blocked} · 距离或穿林超限 ${(issues.outside_range ?? 0) + (issues.vision_exceeded ?? 0)} · 射程或视距未知 ${issues.range_unknown ?? 0} · 排除烟幕等不支持弹种 ${issues.unsupported_ammo ?? 0}</p>
+    ${rows ? `<div class="table-wrap scroll-table"><table><thead><tr><th>选择对方阵地</th><th>样本</th><th>至选点平距与视线</th><th>回看</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <h4>己方历史炮位 → 候选 ${state.sightIndex + 1} · 射程内 ${active.gun_cell_count} 格</h4>
+      ${guns ? `<div class="table-wrap scroll-table"><table><thead><tr><th>选择炮位</th><th>样本</th><th>至候选平距</th><th>估算飞行</th><th>回看</th></tr></thead><tbody>${guns}</tbody></table></div>` : empty("没有满足该候选距离的历史间射炮位。")}
+      <p class="subtle">模型估算 · 最多显示 5 格。时间以炮位至所选候选点的平距除以游戏静态弹速，未计弧线、瞄准、装填与飞行加速。双方记录可能来自不同时间或不同对局。</p>`
+      : empty("未找到范围内的历史记录。可换点、调整我方阵营或清空条件。")}`;
+}
+
+function drawSightlines(ctx, projection) {
+  if (!state.sightPoint) return;
+  const {x, z} = projection;
+  const px = x(state.sightPoint.x), pz = z(state.sightPoint.z);
+  const sites = state.sight?.candidates ?? [];
+  const active = sites[state.sightIndex];
+  ctx.save();
+  function mark(row, i, selected, color, destX, destZ, dashed) {
+    const sx = x(row.x), sz = z(row.map_z);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = selected ? 2.5 : 1;
+    ctx.globalAlpha = selected ? 1 : .6;
+    ctx.setLineDash(dashed ? [5, 5] : []);
+    ctx.beginPath();
+    ctx.moveTo(sx, sz);
+    ctx.lineTo(destX, destZ);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#091015";
+    ctx.beginPath();
+    ctx.arc(sx, sz, selected ? 12 : 9, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = color;
+    ctx.font = "bold 12px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText(String(i + 1), sx, sz + 4);
+  }
+  if (active) {
+    active.guns.forEach((gun, i) => mark(gun, i, i === state.gunIndex, "#4de1d0", x(active.x), z(active.map_z), false));
+    sites.forEach((row, i) => {
+      if (row !== active) mark(row, i, false, "#ff8585", px, pz, row.los.status !== "clear");
+    });
+    mark(active, state.sightIndex, true, "#ff8585", px, pz, active.los.status !== "clear");
+  }
+  ctx.beginPath();
+  ctx.moveTo(px - 10, pz); ctx.lineTo(px + 10, pz);
+  ctx.moveTo(px, pz - 10); ctx.lineTo(px, pz + 10);
+  ctx.strokeStyle = "#f3c969";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function sightAction(action, index) {
+  const sites = state.sight?.candidates;
+  if (!sites) return;
+  const gun = action.startsWith("sight-gun");
+  const row = gun ? sites[state.sightIndex]?.guns[index] : sites[index];
+  if (!row) return;
+  if (action.endsWith("replay")) return replaySite(row);
+  if (!gun) state.sightIndex = index;
+  state.gunIndex = gun ? index : 0;
+  renderSightlines();
+  drawMap();
+  $("mapCanvas").scrollIntoView({block: "nearest"});
+}
+
+async function navigateSite(action, id) {
+  const [i, j] = id.split("-").map(Number);
+  const grid = state.siteGrid;
+  const cell = grid?.cells[i];
+  if (!cell) return;
+  if (action === "site-cell") {
+    focusAt({t: state.t, label: `${siteNames[grid.kind]} · ${cell.match_count} 局 · ${cell.site_count} ${grid.kind === "supply" ? "堆" : "个单位"}`,
+      point: point(cell.center_x, cell.center_z), siteCell: true});
+    return;
+  }
+  return replaySite(cell.evidence[j]);
+}
+
+async function replaySite(site) {
+  if (!site) return;
+  if (fightId() !== site.fight_id) {
+    const expected = state.matchRequest + 1;
+    await loadMatch(site.fight_id);
+    if (state.matchRequest !== expected || fightId() !== site.fight_id) return;
+  }
+  focusAt({t: site.battle_s, label: `${site.unit_name} #${site.net_id} · ${siteNames[site.kind]}`,
+    point: point(site.x, site.map_z), members: [site.net_id], snapshotOnly: true, siteCell: true});
+}
+
+async function loadSupplies(detail) {
+  state.supplies = null;
+  showSupplyGrid(false);
+  $("supplyToggle").disabled = true;
+  $("supplyAudit").textContent = "正在核对补给记录…";
+  $("supplyGrid").replaceChildren();
+  try {
+    const report = await api(`/api/matches/${detail.match.fight_id}/supplies`);
+    if (state.detail !== detail) return;
+    state.supplies = report;
+    renderSupplyAudit(report.audit);
+    const grid = report.hotspots;
+    if (!detail.map?.bounds && grid.cells.length) {
+      state.mapBounds = null;
+      drawMap();
+    }
+    $("supplyToggle").disabled = !grid.cells.length;
+    $("supplyLegend").textContent = `本地历史 · ${grid.match_count} 局 · ${grid.cell_m} 米网格 · 金色越亮表示放置次数越多，包含全场各时刻`;
+    $("supplyGrid").innerHTML = `<p>同地图、同客户端版本，双方合计 · ${grid.match_count} 局有坐标 · ${grid.site_count} 个补给堆 · ${grid.unlocated_count} 个缺坐标</p>
+      <p class="subtle">${grid.match_count === 1 ? "目前仅一局，无法判断跨局频率。" : ""}每堆取最后记录的位置。点击 ${grid.cell_m} 米网格中心查看热图，颜色按放置次数显示。爆炸次数仅代表样本记录。</p>
+      ${grid.cells.length ? `<div class="table-wrap scroll-table"><table><thead><tr><th>网格中心 (x, z)</th><th>出现局数</th><th>放置次数</th><th>爆炸次数</th><th>比赛 ID</th></tr></thead>
+        <tbody>${grid.cells.map((cell, i) => `<tr><td>${button("supply-cell", i, `(${cell.center_x}, ${cell.center_z})`, "link")}</td>
+        <td>${cell.match_count}</td><td>${cell.site_count}</td><td>${cell.explosion_count}</td><td>${escapeHtml(cell.fight_ids.join(" · "))}</td></tr>`).join("")}</tbody></table></div>` : empty("暂无可定位的补给堆。")}`;
+  } catch (error) {
+    if (state.detail === detail) $("supplyAudit").textContent = `无法读取补给记录 · ${error.message}`;
+  }
+}
+
+function renderSupplyAudit(audit) {
+  const {outcomes, events} = audit;
+  if (!audit.site_count) {
+    $("supplyAudit").textContent = state.detail.semantic.entities ? "本局没有补给堆记录。" : "本局缺少实体数据，无法核对补给堆。";
+    return;
+  }
+  const summary = facts([
+    ["爆炸 / 补给堆总数", `${outcomes.exploded} / ${audit.site_count}`],
+    ["其他移除 / 未移除 / 未知", `${outcomes.other} / ${outcomes.open} / ${outcomes.unknown}`],
+    [`爆炸前已知库存 · ${audit.known_stock_count} 堆`, `${fmt(audit.known_stock_kg)} kg`],
+    ["附近友军阵亡 · 去重", `${audit.nearby_victim_count} 个 · 已知 ${fmt(audit.nearby_known_cost_points)} 点${audit.nearby_unknown_cost_count ? ` · ${audit.nearby_unknown_cost_count} 个成本未知` : ""}`],
+  ]);
+  const rows = events.map((event, i) => {
+    const losses = event.nearby_deaths.map(d =>
+      `${escapeHtml(unitName(d.victim_net_id))} #${d.victim_net_id} · ${fmt(d.cost_points)} 点 · ${fmt(d.distance_m)} 米 · ${signed(d.delta_s)} 秒
+       <br><small>战报击杀者 ${escapeHtml(unitName(d.killer_net_id))} #${d.killer_net_id}</small>
+       ${d.hp_drops.length ? `<details><summary>窗口内扣血 · ${d.hp_drops.length} 次</summary>
+         ${d.hp_drops.map(h => `<small>#${h.event_idx} · ${signed(h.delta_ms)} ms · 扣除 ${fmt(h.amount)} HP</small>`).join("<br>")}</details>`
+    : "<br><small>窗口内无扣血记录</small>"}`).join("<br>");
+    return `<tr><td>${hasNumber(event.battle_s) ? button("supply-event", i, fmtTime(event.battle_s, 1), "link") : "时间未知"}
+        <br><small>#${event.net_id} · ${escapeHtml(event.removal_reason_hex)}</small></td>
+      <td>${escapeHtml(playerName(event.owner_player_id))}<br><small>${teamName(event.team_id)}</small></td>
+      <td>${fmt(event.stock_kg)}<br><small>${hasNumber(event.stock_age_s) ? `提前 ${seconds(event.stock_age_s)} 记录` : "库存未知"}</small></td>
+      <td>${event.can_compare ? losses || "未发现" : "缺少时间、位置或队伍信息"}
+        ${event.unlocated_death_count ? `<br><small>同期另有 ${event.unlocated_death_count} 个友军阵亡缺少坐标</small>` : ""}</td></tr>`;
+  }).join("");
+  $("supplyAudit").innerHTML = summary + `<p class="subtle">回放记录 · 按移除码 0x14 识别爆炸。库存取移除前最后一次记录，可能长时间未更新。<br>
+    规则筛选 · 核对前后 ${audit.window_s} 秒、${audit.radius_m} 米内有坐标的友军战损。位置取战报阵亡时或之前最后一次记录，战报时间精确到秒，扣血按毫秒记录。负值表示早于爆炸。仅凭时空接近无法确认爆炸致死。</p>
+    ${rows ? `<div class="table-wrap scroll-table"><table><thead><tr><th>爆炸时间 / 堆编号与原码</th><th>所属玩家</th><th>库存 kg</th><th>附近友军阵亡 / 时间差</th></tr></thead><tbody>${rows}</tbody></table></div>` : empty("未发现爆炸移除记录。")}`;
+}
+
+function showSupplyGrid(visible) {
+  if (visible) resetSites();
+  state.showSupplies = visible;
+  $("supplyToggle").setAttribute("aria-pressed", String(visible));
+  $("supplyToggle").textContent = visible ? "关闭补给热图" : "补给热图";
+  $("supplyLegend").hidden = !visible;
+  if (!visible && state.focus?.supplyCell) {
+    state.focus = null;
+    $("mapFocusLabel").textContent = "";
+  }
+}
+
+function drawSupplyGrid(ctx, projection, grid) {
+  const rgb = grid.kind ? "184, 132, 255" : "255, 180, 48";
+  const half = grid.cell_m / 2;
+  const size = grid.cell_m * projection.scale;
+  const peak = grid.cells.reduce((max, cell) => Math.max(max, cell.site_count), 1);
+  for (const cell of grid.cells) {
+    const x = projection.x(cell.center_x - half);
+    const y = projection.z(cell.center_z - half);
+    ctx.fillStyle = `rgba(${rgb}, ${.14 + .58 * cell.site_count / peak})`;
+    ctx.fillRect(x, y, size, size);
+    ctx.strokeStyle = grid.kind ? "#e3caffbb" : "#ffe59a99";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x, y, size, size);
+  }
+}
+
 function summarizeROI(rows) {
   const groups = new Map();
   const fields = ["cost", "supply_cost_points", "supply_kg", "refund_value", "net_investment",
@@ -626,7 +1126,28 @@ function engagementTarget(item) {
     members: item.teams.flatMap(team => team.unit_net_ids ?? [])};
 }
 
-async function inspectEngagement(id) {
+async function scanSectors() {
+  const current = state.detail;
+  $("scanSectors").disabled = true;
+  $("sectorStatus").textContent = "正在核对各扇区的兵力变化与战损…";
+  try {
+    const data = await api(`/api/matches/${fightId()}/sector-signals`);
+    if (state.detail !== current) return;
+    state.sectorSignals = data.signals;
+    $("sectorStatus").textContent = data.status === "ready"
+      ? `规则推断 · ${data.engagement_count} 个切片 · ${data.signals.length} 条扇区提示` : "缺少地图或开战时间，无法划分扇区。";
+    $("sectorSignals").innerHTML = data.signals.map((row, i) => {
+      const label = row.status === "holding" ? `${teamName(1-row.strong_team)} 牵制` : `${teamName(row.strong_team)} 崩盘`;
+      return button("sector-signal", i, `${fmtTime(row.start_s)} · ${row.name} · ${label}`);
+    }).join("");
+  } catch (error) {
+    if (state.detail === current) $("sectorStatus").textContent = `无法读取扇区提示 · ${error.message}`;
+  } finally {
+    if (state.detail === current) $("scanSectors").disabled = false;
+  }
+}
+
+async function inspectEngagement(id, sectorUid = null) {
   const item = state.engagementById.get(id);
   if (!item) return;
   const request = ++state.engagementRequest;
@@ -639,8 +1160,15 @@ async function inspectEngagement(id) {
   try {
     const detail = await api(`/api/matches/${fightId()}/engagements/${encodeURIComponent(id)}`);
     if (request !== state.engagementRequest) return;
-    state.engagement = {id, events: detail.events ?? [], status: ""};
+    state.engagement = {id, events: detail.events ?? [], density: detail.force_density, status: ""};
     renderEngagementDetail(item);
+    if (sectorUid !== null) {
+      const zone = $("engagementDetail").querySelector(`[data-zone="${sectorUid}"]`);
+      if (zone) {
+        zone.open = true;
+        zone.scrollIntoView({block: "center"});
+      }
+    }
   } catch (error) {
     if (request !== state.engagementRequest) return;
     state.engagement.status = `无法读取事件序列 · ${error.message}`;
@@ -651,6 +1179,49 @@ async function inspectEngagement(id) {
 function eventTarget(event) {
   return {t: event.battle_s, point: point(event.map_x, event.map_z), label: labelFor(eventTypes, event.event_type),
     members: [event.unit_net_id, event.target_net_id].filter(id => id != null)};
+}
+
+const densityPhases = {before: "战前", during: "交战中", end: "切片结束"};
+
+function densityTable(snapshots, sectorIndex = null) {
+  const rows = snapshots.map((sample, i) => {
+    const time = sectorIndex === null ? timeButton("density-snapshot", i, sample.battle_s)
+      : timeButton("sector-snapshot", `${sectorIndex}-${i}`, sample.battle_s);
+    const label = `${densityPhases[sample.phase]} · ${time}`;
+    if (!sample.has_world_positions) return `<tr><td>${label}</td><td colspan="4">此时刻缺少世界坐标</td></tr>`;
+    const side = team => `${fmt(team.known_cost_points)} 点 · ${fmt(team.density_points_per_km2)} 点/km²
+      <br><small>${fmt(team.unit_count)} 个地面单位</small>`;
+    const owner = sectorIndex === null ? "" : `<br><small>控点 ${teamName(sample.owner)}</small>`;
+    return `<tr><td>${label}${owner}</td><td>${side(sample.teams[0])}</td><td>${side(sample.teams[1])}</td>
+      <td>${fmt(sample.alpha_bravo_ratio)}</td><td>${sample.unknown_type_count} / ${sample.unknown_cost_count} / ${sample.unknown_team_count}</td></tr>`;
+  }).join("");
+  return `<div class="table-wrap"><table><thead><tr><th>采样</th><th>Alpha</th><th>Bravo</th><th>点数比 Alpha / Bravo</th>
+    <th>类型 / 成本 / 阵营未知</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function renderEngagementDensity(density) {
+  if (!density) return "";
+  if (density.status !== "estimated") return '<p class="subtle">缺少世界位置，无法估算兵力密度。</p>';
+  const local = `<h4>局部兵力密度</h4>
+    <p class="subtle">模型估算 · 交战中心半径 ${fmt(density.radius_m)} 米 · 名义面积 ${fmt(density.area_km2)} km²。取采样时刻及以前最后记录的世界位置与已知部署点数。位置可能长期未更新，缺少世界坐标的单位不计入。</p>
+    ${densityTable(density.snapshots)}`;
+  if (!density.sectors?.length) return local + empty("缺少有效地图边界或占领区，无法划分扇区。");
+  const sectors = density.sectors.map((sector, i) => {
+    const a = sector.assessment;
+    const labels = {balanced: "战前未形成明显优势", one_sided: "战前缺少双方可比兵力",
+      incomplete: "数据不完整", no_signal: "未达到判定条件",
+      collapse: `${teamName(a.strong_team)} 疑似优势崩盘`, holding: `${teamName(1-a.strong_team)} 疑似以少牵制`};
+    const evidence = hasNumber(a.initial_ratio) ? `${teamName(a.strong_team)} 战前为对方 ${fmt(a.initial_ratio)} 倍，结束时点数变化 ${pct(-a.decline)}。` : "";
+    return `<details class="sector" data-zone="${sector.uid}" ${sector.primary ? "open" : ""}>
+      <summary>${escapeHtml(sector.name)} 区${sector.primary ? " · 交战中心" : ""} · ${fmt(sector.area_km2)} km² · ${labels[a.status]}</summary>
+      <p class="subtle">${evidence} 本切片区内地面战损 Alpha ${fmt(sector.loss_points[0])} 点 / Bravo ${fmt(sector.loss_points[1])} 点 · 扣血及阵亡记录 ${sector.contact_ids.length} 条
+      ${sector.loss_ids.length ? ` · ${escapeHtml(sector.loss_ids.join("、"))}` : ""}</p>
+      ${densityTable(sector.snapshots, i)}</details>`;
+  }).join("");
+  const r = density.rules;
+  return local + `<h4>占领区扇区 · 规则推断</h4>
+    <p class="subtle">按离占领区中心的平距划分整张地图。点击时间查看扇区和单位。控点为当时最后记录，— 表示中立或未知。扇区可能包含远离交战的部队。</p>
+    <details><summary>如何判断牵制和崩盘</summary><p class="subtle">双方战前均有兵力，强方点数至少为弱方 ${r.advantage} 倍，区内有地面扣血或阵亡记录。强方点数下降至少 ${pct(r.decline)} 且被反超，战损超过对方且至少为战前点数的 ${pct(r.loss)}，提示优势崩盘。其余切片持续至少 ${r.hold_s} 秒，双方中点均在场，弱方结束仍在场、战损不高于对方，且战损更低或战前和结束都控点，提示以少牵制。调动和增援也会改变密度。</p></details>${sectors}`;
 }
 
 function renderEngagementDetail(item) {
@@ -688,6 +1259,7 @@ function renderEngagementDetail(item) {
         <p class="subtle">${team.unit_net_ids.map(id => escapeHtml(`${unitName(id)} #${id}`)).join(" · ")}</p>`).join("")}
       <p class="subtle">${item.supply_event_ids?.length ? `补给记录 ${item.supply_event_ids.map(escapeHtml).join("、")}` : "该切片没有分配到补给下降记录。"}</p>
     </details>
+    ${renderEngagementDensity(state.engagement.density)}
     <h4>事件序列</h4>
     <div class="table-wrap scroll-table"><table><thead><tr><th>时间</th><th>事件</th><th>来源</th><th>目标</th><th>地图坐标</th><th>记录编号</th></tr></thead><tbody>${eventRows}</tbody></table></div>`;
   if (headerFocused) detail.querySelector("h3").focus({preventScroll: true});
@@ -799,13 +1371,21 @@ function prepareCanvas(canvas) {
 function mapLimits() {
   if (state.mapBounds) return state.mapBounds;
   const samples = [...state.timeline.deaths, ...state.positions].filter(sample => point(sample.map_x, sample.map_z));
-  if (!samples.length) return null;
   const xs = samples.map(sample => sample.map_x);
   const zs = samples.map(sample => sample.map_z);
+  for (const grid of [state.supplies?.hotspots, state.siteGrid]) {
+    for (const cell of grid?.cells ?? []) {
+      xs.push(cell.center_x - grid.cell_m / 2, cell.center_x + grid.cell_m / 2);
+      zs.push(cell.center_z - grid.cell_m / 2, cell.center_z + grid.cell_m / 2);
+    }
+  }
+  if (!xs.length) return null;
   const margin = Math.max(150, (Math.max(...xs) - Math.min(...xs)) * .12, (Math.max(...zs) - Math.min(...zs)) * .12);
-  state.mapBounds = {xmin: Math.min(...xs) - margin, xmax: Math.max(...xs) + margin,
+  const bounds = {xmin: Math.min(...xs) - margin, xmax: Math.max(...xs) + margin,
     zmin: Math.min(...zs) - margin, zmax: Math.max(...zs) + margin};
-  return state.mapBounds;
+  // A supply-only response can arrive before the first unit positions.
+  if (samples.length) state.mapBounds = bounds;
+  return bounds;
 }
 
 const MAP_MIN_ZOOM = 1;
@@ -947,9 +1527,11 @@ function drawMap() {
   }
   if (!projection) return;
   const {x, z} = projection;
+  if (state.siteGrid) drawSupplyGrid(ctx, projection, state.siteGrid);
+  else if (state.showSupplies && state.supplies) drawSupplyGrid(ctx, projection, state.supplies.hotspots);
   const owners = {};
   for (const event of state.timeline.objectives) {
-    if (event.battle_s <= state.t) owners[event.zone_id] = event.owner_team;
+    if (event.battle_s <= state.t) owners[event.zone_id] = event.taken ? event.owner_team : null;
   }
   for (const zone of state.detail.map?.objectives ?? []) {
     if (!zone.outline.length) continue;
@@ -975,6 +1557,16 @@ function drawMap() {
     ctx.fillText(zone.name, x(center[0]), z(center[1]));
   }
   const focus = state.focus;
+  if (focus?.sector?.length) {
+    ctx.beginPath();
+    focus.sector.forEach(([px, pz], i) => i ? ctx.lineTo(x(px), z(pz)) : ctx.moveTo(x(px), z(pz)));
+    ctx.closePath();
+    ctx.fillStyle = "#b4e95a24";
+    ctx.fill();
+    ctx.strokeStyle = "#b4e95a";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
   if (focus?.path?.length > 1) {
     ctx.beginPath();
     focus.path.forEach((sample, index) => index ? ctx.lineTo(x(sample.x), z(sample.z)) : ctx.moveTo(x(sample.x), z(sample.z)));
@@ -1027,6 +1619,15 @@ function drawMap() {
   if (focus?.point) {
     const px = x(focus.point.x);
     const pz = z(focus.point.z);
+    if (hasNumber(focus.radius_m) && focus.radius_m > 0) {
+      const rx = Math.abs(x(focus.point.x + focus.radius_m) - px);
+      const ry = Math.abs(z(focus.point.z + focus.radius_m) - pz);
+      ctx.beginPath();
+      ctx.ellipse(px, pz, rx, ry, 0, 0, 2 * Math.PI);
+      ctx.strokeStyle = "#b4e95a";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
     ctx.beginPath();
     ctx.arc(px, pz, 10, 0, Math.PI * 2);
     ctx.moveTo(px - 13, pz);
@@ -1040,6 +1641,7 @@ function drawMap() {
     ctx.lineWidth = 2;
     ctx.stroke();
   }
+  drawSightlines(ctx, projection);
 }
 
 function drawTimeline() {
@@ -1082,7 +1684,7 @@ function drawTimeline() {
   ctx.globalAlpha = 1;
   for (const event of state.timeline.objectives) {
     if (!hasNumber(event.battle_s)) continue;
-    ctx.fillStyle = colors[event.owner_team] ?? "#ddd";
+    ctx.fillStyle = event.taken ? colors[event.owner_team] ?? "#ddd" : "#ddd";
     ctx.fillRect(x(event.battle_s) - 2, height * .48, 4, height * .08);
   }
   ctx.fillStyle = "#f3c969";
@@ -1116,6 +1718,14 @@ async function updatePositions() {
     if (controller.signal.aborted || requestedFight !== fightId()) return;
     if (requestedT === state.t) {
       state.positions = data.positions;
+      const target = state.focus?.spawnUnit;
+      if (target != null) {
+        const unit = data.positions.find(row => row.net_id === target);
+        if (unit && point(unit.map_x, unit.map_z)) {
+          centerMapOn(unit.map_x, unit.map_z, Math.max(2.5, state.mapView.zoom));
+        }
+        delete state.focus.spawnUnit;
+      }
       drawMap();
     } else {
       state.positionQueued = true;
@@ -1148,9 +1758,14 @@ function queuePositionUpdate(delay = 75) {
   }, delay);
 }
 
+function clearExpiredSnapshotFocus() {
+  if (state.focus?.snapshotOnly && Math.abs(state.t - state.focus.t) > 0.001) state.focus = null;
+}
+
 function seek(t) {
   if (!hasNumber(t) || !state.detail) return;
   state.t = Math.min(Number($("timeSlider").max), Math.max(Number($("timeSlider").min), t));
+  clearExpiredSnapshotFocus();
   drawAll();
   queuePositionUpdate(75);
 }
@@ -1178,6 +1793,7 @@ function playbackTick(now) {
   state.playbackLast = now;
   const max = Number($("timeSlider").max);
   state.t = Math.min(max, state.t + elapsed * state.playbackRate);
+  clearExpiredSnapshotFocus();
   drawAll();
   if (!state.positionTimer && !state.positionInFlight) {
     state.positionTimer = setTimeout(() => {
@@ -1250,9 +1866,37 @@ async function importReplays(selected) {
 }
 
 function navigateAction(action, id) {
+  if (action.startsWith("sight-")) return sightAction(action, Number(id));
+  if (action.startsWith("site-")) return navigateSite(action, id);
+  if (action.startsWith("tempo-")) return navigateTempo(action, id);
+  if (action === "supply-event") {
+    const event = state.supplies?.audit.events[id];
+    if (event && hasNumber(event.battle_s)) {
+      const location = point(event.x, event.map_z);
+      resetSites();
+      showSupplyGrid(false);
+      focusAt({t: event.battle_s, label: `补给堆 #${event.net_id} 爆炸${location ? "" : " · 位置未知"}`,
+        point: location, radius_m: state.supplies.audit.radius_m, snapshotOnly: true});
+    }
+    return;
+  }
+  if (action === "supply-cell") {
+    const cell = state.supplies?.hotspots.cells[id];
+    if (cell) {
+      showSupplyGrid(true);
+      focusAt({t: state.t, label: `历史补给 · ${cell.match_count} 局 · ${cell.site_count} 堆 · 爆炸 ${cell.explosion_count} 次`,
+        point: point(cell.center_x, cell.center_z), supplyCell: true});
+    }
+    return;
+  }
   if (action === "player") {
     changePlayer(Number(id));
     $("reviewTitle").scrollIntoView({block: "start"});
+    return;
+  }
+  if (action === "sector-signal") {
+    const signal = state.sectorSignals[id];
+    if (signal) return inspectEngagement(signal.engagement_id, signal.uid);
     return;
   }
   if (action === "inspect") {
@@ -1298,6 +1942,29 @@ function navigateAction(action, id) {
       start: moment.start_s, end: moment.end_s, members: moment.unit_net_id == null ? [] : [moment.unit_net_id]};
     if (action === "moment-note") startBookmark(target);
     else focusAt(action === "moment-lead" ? {...target, t: target.t - 10} : target);
+    return;
+  }
+  if (action.startsWith("scoot-")) return navigateScoot(action, id);
+  if (action === "sector-snapshot") {
+    const [zone, i] = id.split("-").map(Number);
+    const sector = state.engagement?.density?.sectors?.[zone];
+    const sample = sector?.snapshots[i];
+    if (!sample) return;
+    state.positions = [];
+    focusAt({t: sample.battle_s, label: `${sector.name} 区 · ${densityPhases[sample.phase]}`,
+      sector: sector.outline, snapshotOnly: true, members: sample.teams.flatMap(team => team.unit_net_ids)});
+    resetMapView();
+    return;
+  }
+  if (action === "density-snapshot") {
+    const density = state.engagement?.density;
+    const sample = density?.snapshots[id];
+    const item = state.engagementById.get(state.engagement?.id);
+    if (sample && item) {
+      state.positions = [];
+      focusAt({...engagementTarget(item), t: sample.battle_s, label: `局部兵力密度 · ${densityPhases[sample.phase]}`,
+        radius_m: density.radius_m, snapshotOnly: true, members: sample.teams.flatMap(team => team.unit_net_ids)});
+    }
     return;
   }
   if (action.startsWith("engagement-")) {
@@ -1372,6 +2039,8 @@ $("reviewWorkspace").addEventListener("click", event => {
 $("matchSelect").onchange = event => loadMatch(Number(event.target.value));
 $("playerSelect").onchange = event => changePlayer(event.target.value === "" ? null : Number(event.target.value));
 $("survivalType").onchange = renderSurvivalChart;
+$("scootFilter").onchange = renderScoot;
+$("scanSectors").onclick = scanSectors;
 $("roiView").onchange = () => {
   closeRoiEvidence();
   renderROI();
@@ -1396,6 +2065,22 @@ document.addEventListener("visibilitychange", () => {
 $("zoomIn").onclick = () => setMapZoom(state.mapView.zoom * 1.5);
 $("zoomOut").onclick = () => setMapZoom(state.mapView.zoom / 1.5);
 $("zoomReset").onclick = resetMapView;
+$("siteKind").onchange = () => {
+  if ($("siteKind").value === "sight") {
+    const player = state.detail?.players?.find(p => p.player_id === state.player);
+    $("sightTeam").value = String(player?.team_id ?? 0);
+  }
+  return loadSites();
+};
+for (const id of ["sightTeam", ...Object.keys(siteFields), "siteUnknown"]) $(id).onchange = loadSites;
+$("siteClear").onclick = () => {
+  clearSiteFilters();
+  return loadSites();
+};
+$("supplyToggle").onclick = () => {
+  showSupplyGrid(!state.showSupplies);
+  drawMap();
+};
 $("legendToggle").onclick = () => {
   const hidden = !$("mapLegend").hidden;
   $("mapLegend").hidden = hidden;
@@ -1454,7 +2139,18 @@ $("mapCanvas").addEventListener("pointerup", event => {
     event.currentTarget.classList.remove("dragging");
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
     if (gesture.moved) return;
-  }
+    if ($("siteKind").value === "sight") {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const projection = mapProjection(rect.width, rect.height);
+      if (!projection) return;
+      const p = projection.toWorld(event.clientX - rect.left, event.clientY - rect.top);
+      const b = projection.bounds;
+      if (p.x < b.xmin || p.x > b.xmax || p.z < b.zmin || p.z > b.zmax) return;
+      state.sightPoint = p;
+      loadSites();
+      return;
+    }
+  } else return;
   const hit = mapUnitAt(event.clientX, event.clientY);
   if (hit) {
     const unit = hit.unit;
